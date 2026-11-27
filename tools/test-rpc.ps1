@@ -46,3 +46,5 @@ try{
  $env:USERPROFILE=$taskOldProfile
  Remove-Item Env:TASKBAR_FIXTURE_CASE -ErrorAction SilentlyContinue
 }
+ # Last probe is an expected failure, so $LASTEXITCODE would leak as the script exit code.
+ exit 0
