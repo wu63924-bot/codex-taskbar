@@ -40,7 +40,6 @@ const WINDOW_OPENCODE_END: usize = WINDOW_OPENCODE + 9;
 const TIP_LIMIT: usize = 127;
 /// 任务栏浮层的菜单标识。
 const TASKBAR_MODE_TRAY: usize = 140;
-const TASKBAR_MODE_ONLY: usize = 141;
 const TASKBAR_MODE_BOTH: usize = 142;
 const TASKBAR_LEFT: usize = 145;
 const TASKBAR_CENTER: usize = 146;
@@ -500,23 +499,7 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     d
 }
 fn update(hwnd: HWND, state: &mut State) -> Result<(), String> {
-    // 仅任务栏模式且浮层已可见时不注册托盘图标；浮层不可用时保留图标作为操作入口。
-    let tray_needed = state.settings.taskbar.shows_tray()
-        || state
-            .taskbar
-            .as_ref()
-            .is_none_or(|taskbar| !taskbar.visible());
-    if !tray_needed {
-        if state.registered {
-            unsafe {
-                Shell_NotifyIconW(NIM_DELETE, &data(hwnd));
-            }
-            state.registered = false;
-            state.icon = None;
-            state.signature = (String::new(), false, 0);
-        }
-        return Ok(());
-    }
+    // 托盘图标常驻：无论浮层是否显示都保留图标，避免图标随浮层显隐反复出现/消失。
     let now = codex::now();
     let size = tray_size(hwnd);
     let stale = icon_stale(&state.views, now);
@@ -785,8 +768,7 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
             let mode = state.settings.taskbar.mode();
             for (id, text, value) in [
                 (TASKBAR_MODE_TRAY, "仅系统托盘", "tray"),
-                (TASKBAR_MODE_ONLY, "仅任务栏", "taskbar"),
-                (TASKBAR_MODE_BOTH, "两者同时", "both"),
+                (TASKBAR_MODE_BOTH, "任务栏 + 托盘", "both"),
             ] {
                 append(
                     t,
@@ -1001,10 +983,9 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
                     }
                 }
             }
-            TASKBAR_MODE_TRAY | TASKBAR_MODE_ONLY | TASKBAR_MODE_BOTH => {
+            TASKBAR_MODE_TRAY | TASKBAR_MODE_BOTH => {
                 let mut next = state.settings.clone();
                 next.taskbar.mode = match selected {
-                    TASKBAR_MODE_ONLY => "taskbar",
                     TASKBAR_MODE_BOTH => "both",
                     _ => "tray",
                 }

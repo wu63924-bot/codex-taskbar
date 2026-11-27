@@ -1042,11 +1042,6 @@ impl Taskbar {
         }
     }
 
-    /// 浮层当前是否真的绘制在任务栏上；宿主据此决定是否需要保留托盘图标。
-    pub fn visible(&self) -> bool {
-        self.visible
-    }
-
     /// 隐藏并按需记录一次原因；日志只含固定分类，不含坐标与内容。
     fn hide_with(&mut self, reason: &str) {
         if self.hidden_streak == 0 {
