@@ -67,6 +67,16 @@ impl Control {
         }
     }
 }
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        // 事件句柄随最后一个 Arc<Control> 释放而关闭：detach 的 worker 线程仍持有 Arc，
+        // 因此不会出现线程使用已关闭句柄的情况，也不会在 detach 路径泄漏句柄。
+        unsafe {
+            CloseHandle(self.event as HANDLE);
+        }
+    }
+}
 pub struct Worker {
     pub control: Arc<Control>,
     thread: Option<thread::JoinHandle<()>>,
@@ -106,15 +116,12 @@ impl Drop for Worker {
         }
         // 有限等待：Provider 可能正处于同步 HTTPS 调用中，不能让退出被网络超时拖延。
         if self.done.recv_timeout(Duration::from_millis(200)).is_err() {
-            // 线程仍在运行：detach 线程并保留事件句柄不关闭，避免线程使用已释放的句柄。
+            // 线程仍在运行：detach。事件句柄由 Control 的最后一个 Arc 关闭，此处不得提前关闭。
             self.thread = None;
             return;
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
-        }
-        unsafe {
-            CloseHandle(self.control.event as HANDLE);
         }
     }
 }

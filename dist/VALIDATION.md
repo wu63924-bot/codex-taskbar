@@ -34,7 +34,18 @@
 | 直连与 NO_PROXY 语义 | 直连显式用 `WINHTTP_ACCESS_TYPE_NO_PROXY`，与日志 `direct` 一致；**`NO_PROXY` 未实现**，属已知限制 |
 | 凭据泄露路径 | 未发现：日志只有固定分类 / 耗时 / 退避；错误文案固定；缓存只存指纹；本轮脚本使用自造无效值 |
 
-**仍未验证**：真实额度字段与百分比方向、恢复时间单位、月度窗口、额度耗尽态、官方控制台比对、真实 401/429 行为、账户切换、双平台真实数值同屏显示、网络恢复后 OpenCode 自动恢复的成功分支。
+
+**退出修复的安全性核查（第二轮，2026-11-27）**：
+
+| 核查点 | 结论 |
+|---|---|
+| detach 后访问已释放资源 | 不会：worker 线程持有 `Arc<Control>`，Control 随最后一个 Arc 释放；WinHTTP `Handle` 与 `Slot`（含 CodexProvider）都在线程栈上，线程结束才释放 |
+| 事件句柄生命周期 | 本轮改为由 `Drop for Control` 关闭，绑定到最后一个 `Arc<Control>`。原先在 `Worker::Drop` 关闭，会在 detach 路径泄漏句柄；若在 detach 后立即关闭则可能让线程使用已释放句柄 |
+| 重复创建 Worker 的泄漏 | 每次 `Worker::start` 创建一个事件句柄，现由 Control 释放，detach 路径同样不泄漏；程序只在启动时创建一次 |
+| Codex 子进程回收 | `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 已设置（`src/codex.rs:140`）；进程退出时 Job 句柄关闭 → 子进程被杀。detach 不改变该行为 |
+| WinHTTP 耗时是否真正有界 | 有界：resolve 5s + connect 10s + send 15s + receive 20s ≤ 50s，WinHTTP 不自动重试；黑洞代理实测 24 秒 |
+
+**真实账户验收（第二轮）**：`OPENCODE_API_KEY` 在 Process / User / Machine 与 `HKCU\Environment` 中仍未检测到，未发送任何真实额度请求；真实字段、百分比方向、官方控制台比对与双平台真实数值仍**未验证**。
 
 ## 2026-11-27 P3：OpenCode Go 接入与双平台状态栏
 

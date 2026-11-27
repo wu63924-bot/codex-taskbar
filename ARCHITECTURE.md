@@ -323,7 +323,7 @@ startup / icon 为叶子模块，不反向依赖
 
 | 事项 | 结果 |
 |---|---|
-| 退出机制 | `Worker::Drop` 原为无条件 `join`；HTTPS 请求进行中（实测阻塞 24 秒）会让退出被拖到网络超时。改为「置 stop + SetEvent + 最多等 200 ms」，超时 detach 线程并保留事件句柄不关闭；正常退出 6–9 ms，阻塞中退出 220 ms |
+| 退出机制 | `Worker::Drop` 原为无条件 `join`；HTTPS 请求进行中（实测阻塞 24 秒）会让退出被拖到网络超时。改为「置 stop + SetEvent + 最多等 200 ms」，超时 detach 线程；事件句柄改由 `Drop for Control` 关闭（绑定最后一个 `Arc`），detach 路径不泄漏句柄也不会出现线程使用已关闭句柄。实测正常退出 6–9 ms，阻塞中退出 206–225 ms |
 | 单 worker 串行影响 | OpenCode 阻塞 24 秒期间 Codex 不刷新；阻塞结束后下一轮仍按原 60 秒锚点执行（实测第 60 秒整完成采样），不累积漂移。未重构线程模型 |
 | 新增脚本 | `tools\test-opencode.ps1`：本地黑洞代理（只 accept 不响应）+ 自造无效 key，验证「仅 Codex 时无 OpenCode 请求」「双平台阻塞与独立退避」「阻塞中退出」；不产生外部认证流量 |
 | 安全核查 | FNV-1a 仅作本机缓存归属判定，不参与认证；证书校验保持默认；重定向已禁用；日志只记 `proxy_source`；`NO_PROXY` 仍未实现 |

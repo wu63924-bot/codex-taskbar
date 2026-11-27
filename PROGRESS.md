@@ -45,6 +45,7 @@ P3 代码与离线验证已完成，并补做了 P3-V 专项：真实请求路�
 - 2026-11-27 P3 WinHTTP 调用链实测：用自造无效 key 请求 `zen/go/v1/usage` 返回 401，按认证类退避 300 秒；同时确认禁用自动重定向与认证头设置成功。仅证明调用链与错误映射，不代表额度字段结构已验证
 - 2026-11-27 P3-V 故障隔离实测（新增 `tools\test-opencode.ps1`，本地黑洞代理 + 自造无效 key）：仅 Codex 时无 OpenCode 请求；双平台时 OpenCode 阻塞 24 秒后 `网络超时` 并独立退避 60 秒，Codex 仍在第 60 秒精确完成下一次采样；阻塞中关闭程序退出 220 ms
 - 2026-11-27 P3-V 缺陷修复：`Worker::Drop` 原无条件 `join`，HTTPS 阻塞时退出 >5 秒（首轮脚本判失败）；改为最多等待 200 ms，超时 detach 线程并保留事件句柄。修复后 Release 555,520 字节，52 项测试、Clippy、四个脚本回归全部通过
+- 2026-11-27 P3-V 第二轮：退出修复安全性核查，事件句柄改由 `Drop for Control` 关闭（绑定最后一个 `Arc`），消除 detach 路径句柄泄漏风险；`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 已设置，Codex 子进程回收不受影响。复跑 test-opencode（阻塞中退出 206 ms）与 test-interaction（7 ms）通过
 - 2026-11-27 P3 性能短采样：25 秒隔离目录运行，Working Set 10.52 MiB、Private 1.74 MiB、5 线程、161 句柄（对比 P2 运行实例 9.67 MiB，增幅 <2 MiB 目标内）
 详细记录见 `VALIDATION.md`、`PERFORMANCE.md`。
 
