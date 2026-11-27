@@ -1,8 +1,10 @@
 use crate::{
-    codex::{self, Server},
+    codex::{self, CodexProvider},
     diagnostics,
+    provider::{ErrorKind, FetchCtx, Provider, ProviderError, QuotaSnapshot},
     storage::{self, Cache},
     tray::{UPDATE, View},
+    usage::Snapshot,
 };
 use std::{
     sync::{
@@ -76,55 +78,99 @@ impl Drop for Worker {
         }
     }
 }
+
+/// 每个平台独立的调度状态：失败、退避与视图互不影响。
+struct Slot {
+    provider: Box<dyn Provider>,
+    view: View,
+    account: Option<String>,
+    failures: usize,
+    deadline: Instant,
+    last_query: Instant,
+    last_saved: Instant,
+    previous_error: Option<ProviderError>,
+}
+
+/// 成功后的调度：60 秒后再查，失败计数清零。
+fn schedule_success(slot: &mut Slot, now: Instant) {
+    slot.failures = 0;
+    slot.deadline = now + Duration::from_secs(60);
+}
+
+/// 失败后的调度：结构化分类决定退避，返回本次等待秒数。
+fn schedule_failure(slot: &mut Slot, error: &ProviderError, now: Instant) -> u64 {
+    let delay = diagnostics::retry(error.kind, slot.failures, error.retry_after);
+    slot.failures = slot.failures.saturating_add(1);
+    slot.deadline = now + Duration::from_secs(delay);
+    delay
+}
+
+/// 下一轮唤醒时刻取所有平台中最早的截止时间；某平台退避不会拖住其他平台。
+fn next_deadline(slots: &[Slot]) -> Instant {
+    slots
+        .iter()
+        .map(|slot| slot.deadline)
+        .min()
+        .unwrap_or_else(Instant::now)
+}
+
 fn run(c: Arc<Control>, hwnd: usize) {
     let cache = storage::load::<Cache>("cache.json").filter(|x| x.valid(codex::now()));
-    let mut account = cache.as_ref().map(|x| x.account_key.clone());
-    let mut view = View {
-        snapshot: cache.map(|x| x.snapshot),
-        error: None,
-        unverified_cache: true,
+    let cached = cache.as_ref().map(|x| QuotaSnapshot::from(x.snapshot.clone()));
+    let mut slots: Vec<Slot> = vec![Slot {
+        provider: Box::new(CodexProvider::new()),
+        view: View {
+            snapshot: cached.clone(),
+            error: None,
+            unverified_cache: cached.is_some(),
+        },
+        account: cache.as_ref().map(|x| x.account_key.clone()),
+        failures: 0,
+        deadline: Instant::now(),
+        last_query: Instant::now() - Duration::from_secs(60),
+        last_saved: Instant::now() - Duration::from_secs(60),
+        previous_error: None,
+    }];
+    let ctx = FetchCtx {
+        wake: Some(c.event),
+        stop: c.stop.clone(),
     };
-    view.unverified_cache = view.snapshot.is_some();
-    c.publish(hwnd, view.clone());
-    let mut server: Option<Server> = None;
-    let mut failures = 0;
-    let mut deadline = Instant::now();
-    let mut last_query = Instant::now() - Duration::from_secs(60);
-    let mut last_saved = Instant::now() - Duration::from_secs(60);
-    let mut previous_error = None;
+    let smoke = std::env::args().any(|a| a == "--monitor-smoke");
     storage::log("monitor_started");
     storage::log(&diagnostics::proxy_summary());
     while !c.stop.load(Ordering::Acquire) {
         if c.refresh.swap(false, Ordering::AcqRel) {
-            deadline = Instant::now();
+            let now = Instant::now();
+            for slot in slots.iter_mut() {
+                slot.deadline = now;
+            }
         }
-        if Instant::now() >= deadline {
-            last_query = Instant::now();
-            let result = (|| {
-                if server.is_none() {
-                    server = Some(Server::start_with_wake(
-                        Some(c.event),
-                        Some(c.stop.clone()),
-                    )?);
-                }
-                server.as_mut().unwrap().read()
-            })();
-            match result {
-                Ok((snapshot, key)) => {
-                    if std::env::args().any(|a| a == "--monitor-smoke") {
-                        storage::log(&format!("test_sample fetched_at={}", snapshot.fetched_at));
+        let now = Instant::now();
+        for slot in slots.iter_mut() {
+            if now < slot.deadline {
+                continue;
+            }
+            slot.last_query = Instant::now();
+            match slot.provider.fetch(&ctx) {
+                Ok(output) => {
+                    if smoke {
+                        storage::log(&format!("test_sample fetched_at={}", output.snapshot.fetched_at));
                     }
-                    view = View {
-                        snapshot: Some(snapshot.clone()),
+                    slot.view = View {
+                        snapshot: Some(output.snapshot.clone()),
                         error: None,
                         unverified_cache: false,
                     };
-                    account = Some(key.clone());
-                    if last_saved.elapsed() >= Duration::from_secs(60) {
+                    if let Some(key) = output.account_key.clone() {
+                        slot.account = Some(key);
+                    }
+                    if slot.last_saved.elapsed() >= Duration::from_secs(60)
+                        && let Some(key) = slot.account.clone()
+                    {
                         if storage::save(
                             "cache.json",
                             &Cache {
-                                snapshot,
+                                snapshot: Snapshot::from(&output.snapshot),
                                 account_key: key,
                             },
                         )
@@ -132,83 +178,147 @@ fn run(c: Arc<Control>, hwnd: usize) {
                         {
                             storage::log("cache_write_failed");
                         }
-                        last_saved = Instant::now();
+                        slot.last_saved = Instant::now();
                     }
-                    if previous_error.take().is_some() {
+                    if slot.previous_error.take().is_some() {
                         storage::log("quota_recovered");
                     }
-                    failures = 0;
-                    deadline = Instant::now() + Duration::from_secs(60);
-                    if let Some(s) = server.as_mut() {
-                        s.notified = false;
-                    }
+                    schedule_success(slot, Instant::now());
+                    slot.provider.on_success();
                 }
                 Err(error) => {
-                    let switched = server
+                    let current = slot.provider.on_failure(&error);
+                    let switched = current
                         .as_ref()
-                        .and_then(|s| s.current_account.as_ref())
-                        .zip(account.as_ref())
+                        .zip(slot.account.as_ref())
                         .is_some_and(|(a, b)| a != b);
-                    if switched || diagnostics::auth(&error) {
-                        view.snapshot = None;
-                        view.unverified_cache = false;
-                        account = None;
+                    if switched || error.kind == ErrorKind::Auth {
+                        slot.view.snapshot = None;
+                        slot.view.unverified_cache = false;
+                        slot.account = None;
                     }
-                    if previous_error.as_ref() != Some(&error) {
-                        storage::log(&error);
-                        previous_error = Some(error.clone());
+                    if slot.previous_error.as_ref() != Some(&error) {
+                        storage::log(&error.message);
+                        slot.previous_error = Some(error.clone());
                     }
-                    view.error = Some(error);
-                    let delay = diagnostics::retry(
-                        view.error.as_deref().unwrap(),
-                        failures,
-                        server.as_ref().and_then(|s| s.retry_after),
-                    );
-                    server = None;
-                    deadline = Instant::now() + Duration::from_secs(delay);
-                    failures = failures.saturating_add(1);
+                    slot.view.error = Some(error.message.clone());
+                    let delay = schedule_failure(slot, &error, Instant::now());
                     storage::log(&format!(
-                        "retry_scheduled failures={failures} delay_seconds={delay} next_at={}",
+                        "retry_scheduled failures={} delay_seconds={delay} next_at={}",
+                        slot.failures,
                         codex::now().saturating_add(delay)
                     ));
                 }
             }
-            c.publish(hwnd, view.clone());
+            c.publish(hwnd, slot.view.clone());
         }
         if c.stop.load(Ordering::Acquire) {
             break;
         }
-        let millis = deadline
+        let millis = next_deadline(&slots)
             .saturating_duration_since(Instant::now())
             .as_millis()
             .min(u32::MAX as u128 - 1) as u32;
         unsafe {
             WaitForSingleObject(c.event as HANDLE, millis);
         }
-        if let Some(s) = server.as_mut() {
-            match s.drain_notifications() {
+        for slot in slots.iter_mut() {
+            match slot.provider.on_wake() {
                 Ok(true) => {
-                    deadline = deadline.min(
-                        (last_query + Duration::from_secs(15))
+                    slot.deadline = slot.deadline.min(
+                        (slot.last_query + Duration::from_secs(15))
                             .max(Instant::now() + Duration::from_secs(1)),
                     );
                 }
                 Ok(false) => {}
-                Err(e) => {
-                    let delay = diagnostics::retry(&e, failures, None);
-                    view.error = Some(e);
-                    c.publish(hwnd, view.clone());
-                    server = None;
-                    deadline = Instant::now() + Duration::from_secs(delay);
-                    failures = failures.saturating_add(1);
+                Err(error) => {
+                    let _ = slot.provider.on_failure(&error);
+                    slot.view.error = Some(error.message.clone());
+                    c.publish(hwnd, slot.view.clone());
+                    let delay = schedule_failure(slot, &error, Instant::now());
                     storage::log(&format!(
-                        "retry_scheduled failures={failures} delay_seconds={delay} next_at={}",
+                        "retry_scheduled failures={} delay_seconds={delay} next_at={}",
+                        slot.failures,
                         codex::now().saturating_add(delay)
                     ));
                 }
             }
         }
     }
-    drop(server);
+    drop(slots);
     storage::log("monitor_stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockProvider;
+    impl Provider for MockProvider {
+        fn id(&self) -> &'static str {
+            "mock"
+        }
+        fn fetch(&mut self, _ctx: &FetchCtx) -> Result<crate::provider::FetchOutput, ProviderError> {
+            Err(ProviderError::from_message(ErrorKind::Internal, "未实现"))
+        }
+    }
+
+    fn slot(deadline: Instant) -> Slot {
+        Slot {
+            provider: Box::new(MockProvider),
+            view: View::default(),
+            account: None,
+            failures: 0,
+            deadline,
+            last_query: Instant::now(),
+            last_saved: Instant::now(),
+            previous_error: None,
+        }
+    }
+
+    #[test]
+    fn failure_backoff_is_per_provider() {
+        let start = Instant::now();
+        let mut failing = slot(start);
+        let healthy_deadline = start + Duration::from_secs(60);
+        let healthy = slot(healthy_deadline);
+        let error = ProviderError::from_message(ErrorKind::Timeout, "网络超时");
+        assert_eq!(schedule_failure(&mut failing, &error, start), 60);
+        assert_eq!(schedule_failure(&mut failing, &error, start), 120);
+        assert_eq!(schedule_failure(&mut failing, &error, start), 300);
+        assert_eq!(failing.failures, 3);
+        // 另一个平台的截止时间与失败计数完全不受影响。
+        assert_eq!(healthy.deadline, healthy_deadline);
+        assert_eq!(healthy.failures, 0);
+        assert_eq!(healthy.view.snapshot, None);
+    }
+
+    #[test]
+    fn auth_and_denied_failures_use_long_backoff() {
+        let start = Instant::now();
+        let mut slot_state = slot(start);
+        for kind in [ErrorKind::Auth, ErrorKind::Denied] {
+            let error = ProviderError::from_message(kind, "认证失效");
+            assert_eq!(schedule_failure(&mut slot_state, &error, start), 300);
+        }
+    }
+
+    #[test]
+    fn next_deadline_is_the_earliest() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(30);
+        let earlier = start + Duration::from_secs(5);
+        assert_eq!(next_deadline(&[slot(later), slot(earlier)]), earlier);
+    }
+
+    #[test]
+    fn success_resets_backoff() {
+        let start = Instant::now();
+        let mut slot_state = slot(start);
+        let error = ProviderError::from_message(ErrorKind::Network, "网络连接失败");
+        schedule_failure(&mut slot_state, &error, start);
+        schedule_success(&mut slot_state, start);
+        assert_eq!(slot_state.failures, 0);
+        assert_eq!(slot_state.deadline, start + Duration::from_secs(60));
+    }
 }

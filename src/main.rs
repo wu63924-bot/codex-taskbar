@@ -3,6 +3,7 @@
 mod codex;
 mod diagnostics;
 mod icon;
+mod provider;
 mod startup;
 mod storage;
 mod tray;
@@ -12,9 +13,12 @@ mod worker;
 fn main() {
     if std::env::args().any(|a| a == "--probe") {
         match codex::Server::start().and_then(|mut s| s.read()) {
-            Ok((snapshot, _)) => println!("{}", serde_json::to_string_pretty(&snapshot).unwrap()),
+            Ok(output) => println!(
+                "{}",
+                serde_json::to_string_pretty(&usage::Snapshot::from(&output.snapshot)).unwrap()
+            ),
             Err(error) => {
-                eprintln!("{error}");
+                eprintln!("{}", error.message);
                 std::process::exit(1);
             }
         }

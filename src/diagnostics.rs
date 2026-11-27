@@ -1,7 +1,10 @@
+use crate::provider::ErrorKind;
 use serde_json::Value;
 
 // Raw RPC messages, headers and stderr never leave this classifier.
-pub fn classify(message: &str, status: Option<u64>) -> &'static str {
+
+/// 唯一分类点：一次匹配同时产出结构化分类与用户可见文案。
+pub fn classify_kind(message: &str, status: Option<u64>) -> (ErrorKind, &'static str) {
     let text = message.to_ascii_lowercase();
     let status = status.or_else(|| {
         ["http", "status"]
@@ -21,16 +24,19 @@ pub fn classify(message: &str, status: Option<u64>) -> &'static str {
             .find(|n| matches!(n, 401 | 403 | 429 | 500 | 502 | 503 | 504))
     });
     match status {
-        Some(401) => "认证失效（HTTP 401），请在 Codex 重新登录",
-        Some(403) => "访问被拒绝（HTTP 403）",
-        Some(429) => "请求受限（HTTP 429）",
-        Some(500 | 502 | 503 | 504) => "额度服务暂不可用（HTTP 5xx）",
+        Some(401) => (
+            ErrorKind::Auth,
+            "认证失效（HTTP 401），请在 Codex 重新登录",
+        ),
+        Some(403) => (ErrorKind::Denied, "访问被拒绝（HTTP 403）"),
+        Some(429) => (ErrorKind::RateLimited, "请求受限（HTTP 429）"),
+        Some(500 | 502 | 503 | 504) => (ErrorKind::Internal, "额度服务暂不可用（HTTP 5xx）"),
         _ if text.contains("refresh token")
             || text.contains("token expired")
             || text.contains("authentication required")
             || text.contains("unauthorized") =>
         {
-            "认证失效，请在 Codex 重新登录"
+            (ErrorKind::Auth, "认证失效，请在 Codex 重新登录")
         }
         _ if text.contains("proxy")
             && (text.contains("connect")
@@ -38,33 +44,35 @@ pub fn classify(message: &str, status: Option<u64>) -> &'static str {
                 || text.contains("refused")
                 || text.contains("tunnel")) =>
         {
-            "代理连接失败"
+            (ErrorKind::Network, "代理连接失败")
         }
-        _ if text.contains("timeout") || text.contains("timed out") => "网络超时",
+        _ if text.contains("timeout") || text.contains("timed out") => {
+            (ErrorKind::Timeout, "网络超时")
+        }
         _ if text.contains("decode")
             || text.contains("deserialize")
             || text.contains("json")
             || text.contains("parse") =>
         {
-            "接口响应格式异常"
+            (ErrorKind::Parse, "接口响应格式异常")
         }
         _ if text.contains("connect")
             || text.contains("dns")
             || text.contains("certificate")
             || text.contains("error sending request") =>
         {
-            "网络连接失败"
+            (ErrorKind::Network, "网络连接失败")
         }
-        _ => "额度服务错误（原因未知）",
+        _ => (ErrorKind::Unknown, "额度服务错误（原因未知）"),
     }
 }
 
-pub fn rpc(error: &Value) -> (&'static str, Option<u64>) {
+pub fn rpc(error: &Value) -> (ErrorKind, &'static str, Option<u64>) {
     let status = error
         .pointer("/data/httpStatus")
         .or_else(|| error.pointer("/data/status"))
         .and_then(Value::as_u64);
-    let kind = classify(
+    let (kind, text) = classify_kind(
         error.get("message").and_then(Value::as_str).unwrap_or(""),
         status,
     );
@@ -85,15 +93,12 @@ pub fn rpc(error: &Value) -> (&'static str, Option<u64>) {
         })
         // Reject corrupt durations before constructing an Instant deadline.
         .filter(|seconds| *seconds <= 31_536_000);
-    (kind, delay)
+    (kind, text, delay)
 }
 
-pub fn auth(error: &str) -> bool {
-    error.contains("认证失效") || error.contains("已登录") || error.contains("登录方式")
-}
-
-pub fn retry(error: &str, failures: usize, retry_after: Option<u64>) -> u64 {
-    let base = if auth(error) || error.contains("HTTP 403") {
+/// 退避只依赖结构化分类：认证失效与拒绝访问至少 300 秒，其余走 60/120/300。
+pub fn retry(kind: ErrorKind, failures: usize, retry_after: Option<u64>) -> u64 {
+    let base = if matches!(kind, ErrorKind::Auth | ErrorKind::Denied) {
         300
     } else {
         crate::usage::retry_seconds(failures)
@@ -146,22 +151,42 @@ mod tests {
             ("SECRET", "原因未知"),
             ("account_401 SECRET", "原因未知"),
         ] {
-            let result = classify(message, None);
+            let result = classify_kind(message, None).1;
             assert!(result.contains(expected));
             assert!(!result.contains("SECRET"));
         }
     }
     #[test]
+    fn kinds_cover_every_category() {
+        for (message, status, expected) in [
+            ("HTTP 401", None, ErrorKind::Auth),
+            ("HTTP 403", None, ErrorKind::Denied),
+            ("HTTP 429", None, ErrorKind::RateLimited),
+            ("HTTP 503", None, ErrorKind::Internal),
+            ("authentication required", None, ErrorKind::Auth),
+            ("proxy connect failed", None, ErrorKind::Network),
+            ("operation timed out", None, ErrorKind::Timeout),
+            ("decode error", None, ErrorKind::Parse),
+            ("dns failure", None, ErrorKind::Network),
+            ("SECRET", None, ErrorKind::Unknown),
+        ] {
+            assert_eq!(classify_kind(message, status).0, expected, "{message}");
+        }
+    }
+    #[test]
     fn rate_limit_delay_and_auth_backoff() {
-        let (error, delay) = rpc(
+        let (kind, text, delay) = rpc(
             &json!({"code":-32000,"message":"SECRET", "data":{"httpStatus":429,"headers":{"retry-after":"600"}}}),
         );
-        assert!(error.contains("429"));
-        assert_eq!(retry(error, 0, delay), 600);
-        assert_eq!(retry("认证失效", 0, None), 300);
-        assert_eq!(retry("网络超时", 0, None), 60);
+        assert!(text.contains("429"));
+        assert_eq!(kind, ErrorKind::RateLimited);
+        assert_eq!(retry(kind, 0, delay), 600);
+        assert_eq!(retry(ErrorKind::Auth, 0, None), 300);
+        assert_eq!(retry(ErrorKind::Denied, 0, None), 300);
+        assert_eq!(retry(ErrorKind::Timeout, 0, None), 60);
+        assert_eq!(retry(ErrorKind::Unknown, 5, None), 300);
         assert_eq!(
-            rpc(&json!({"message":"HTTP 429 Retry-After: 180 SECRET"})).1,
+            rpc(&json!({"message":"HTTP 429 Retry-After: 180 SECRET"})).2,
             Some(180)
         );
     }

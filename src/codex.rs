@@ -1,6 +1,7 @@
 use crate::{
-    diagnostics, storage,
-    usage::{self, Snapshot},
+    diagnostics,
+    provider::{ErrorKind, FetchCtx, FetchOutput, Provider, ProviderError, QuotaSnapshot},
+    storage, usage,
 };
 use serde_json::{Value, json};
 use std::os::windows::{io::AsRawHandle, process::CommandExt};
@@ -94,14 +95,15 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn start() -> Result<Self, String> {
+    pub fn start() -> Result<Self, ProviderError> {
         Self::start_with_wake(None, None)
     }
     pub fn start_with_wake(
         wake: Option<usize>,
         stop: Option<Arc<AtomicBool>>,
-    ) -> Result<Self, String> {
-        let path = discover().ok_or("未找到 Codex CLI")?;
+    ) -> Result<Self, ProviderError> {
+        let path = discover()
+            .ok_or_else(|| ProviderError::from_message(ErrorKind::Internal, "未找到 Codex CLI"))?;
         let mut child = Command::new(path)
             .args([
                 "app-server",
@@ -130,7 +132,7 @@ impl Server {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|_| "无法启动 Codex CLI")?;
+            .map_err(|_| ProviderError::from_message(ErrorKind::Internal, "无法启动 Codex CLI"))?;
         // Fail closed: a monitor must not leave an unmanaged process tree behind.
         let job = unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -150,7 +152,10 @@ impl Server {
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("无法管理 Codex 子进程".into());
+                return Err(ProviderError::from_message(
+                    ErrorKind::Internal,
+                    "无法管理 Codex 子进程",
+                ));
             }
             job
         };
@@ -184,9 +189,10 @@ impl Server {
                 if n == 0 {
                     break;
                 }
-                let kind = diagnostics::classify(&String::from_utf8_lossy(&buffer[..n]), None);
-                if !kind.contains("原因未知") {
-                    *stderr_note.lock().unwrap() = Some(kind);
+                let (kind, text) =
+                    diagnostics::classify_kind(&String::from_utf8_lossy(&buffer[..n]), None);
+                if kind != ErrorKind::Unknown {
+                    *stderr_note.lock().unwrap() = Some(text);
                 }
             }
         });
@@ -209,13 +215,18 @@ impl Server {
         Ok(server)
     }
 
-    fn send(&mut self, value: &Value) -> Result<(), String> {
+    fn send(&mut self, value: &Value) -> Result<(), ProviderError> {
         writeln!(self.input, "{value}")
             .and_then(|_| self.input.flush())
-            .map_err(|_| "额度服务管道已关闭".into())
+            .map_err(|_| ProviderError::from_message(ErrorKind::Internal, "额度服务管道已关闭"))
     }
 
-    fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+    fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, ProviderError> {
         self.next_id += 1;
         let id = self.next_id;
         self.retry_after = None;
@@ -229,7 +240,7 @@ impl Server {
             loop {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return Err("网络超时（额度查询超时）".into());
+                    return Err(request_timeout());
                 }
                 let line = self.receive(deadline)?;
                 let Ok(value) = serde_json::from_str::<Value>(&line) else {
@@ -243,47 +254,45 @@ impl Server {
                 if let Some(result) = response(&value, id) {
                     if let Some(error) = value.get("error") {
                         rpc_code = error.get("code").and_then(Value::as_i64);
-                        self.retry_after = diagnostics::rpc(error).1;
+                        self.retry_after = diagnostics::rpc(error).2;
                     }
                     return result;
                 }
             }
         })();
-        let result = result.map_err(|e| {
-            if malformed && e.contains("超时") {
-                "接口响应格式异常".into()
+        let result = result.map_err(|error: ProviderError| {
+            if malformed && error.kind == ErrorKind::Timeout {
+                ProviderError::from_message(ErrorKind::Parse, "接口响应格式异常")
             } else {
-                e
+                error
             }
         });
+        // A stop request is not a query failure and must not pollute the log.
         if let Err(error) = &result
-            && error != "监控已停止"
+            && !self.stopped()
         {
             let stderr = self.stderr_kind.lock().unwrap().unwrap_or("none");
             storage::log(&format!(
-                "query_failed method={method} elapsed_ms={} rpc_code={rpc_code:?} category={error} stderr_category={stderr}",
-                started.elapsed().as_millis()
+                "query_failed method={method} elapsed_ms={} rpc_code={rpc_code:?} category={} stderr_category={stderr}",
+                started.elapsed().as_millis(),
+                error.message
             ));
         }
         result
     }
 
-    fn receive(&self, deadline: Instant) -> Result<String, String> {
+    fn receive(&self, deadline: Instant) -> Result<String, ProviderError> {
         loop {
-            if self
-                .stop
-                .as_ref()
-                .is_some_and(|s| s.load(Ordering::Acquire))
-            {
-                return Err("监控已停止".into());
+            if self.stopped() {
+                return Err(monitor_stopped());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err("网络超时（额度查询超时）".into());
+                return Err(request_timeout());
             }
             match self.lines.try_recv() {
                 Ok(line) => return Ok(line),
-                Err(mpsc::TryRecvError::Disconnected) => return Err("额度服务已退出".into()),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(service_exited()),
                 Err(mpsc::TryRecvError::Empty) => {}
             }
             if let Some(event) = self.wake {
@@ -296,14 +305,20 @@ impl Server {
                 }
             } else {
                 return self.lines.recv_timeout(left).map_err(|e| match e {
-                    mpsc::RecvTimeoutError::Timeout => "网络超时（额度查询超时）".into(),
-                    _ => "额度服务已退出".into(),
+                    mpsc::RecvTimeoutError::Timeout => request_timeout(),
+                    _ => service_exited(),
                 });
             }
         }
     }
 
-    pub fn read(&mut self) -> Result<(Snapshot, String), String> {
+    fn stopped(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::Acquire))
+    }
+
+    pub fn read(&mut self) -> Result<FetchOutput, ProviderError> {
         let account = self.request(
             "account/read",
             json!({"refreshToken":false}),
@@ -312,12 +327,15 @@ impl Server {
         let data = account
             .get("account")
             .filter(|a| !a.is_null())
-            .ok_or("请确认 Codex CLI 已登录")?;
+            .ok_or_else(|| ProviderError::from_message(ErrorKind::Auth, "请确认 Codex CLI 已登录"))?;
         if !matches!(
             data.get("type").and_then(Value::as_str),
             Some("chatgpt" | "chatgptAuthTokens")
         ) {
-            return Err("当前登录方式不支持 ChatGPT 额度".into());
+            return Err(ProviderError::from_message(
+                ErrorKind::Auth,
+                "当前登录方式不支持 ChatGPT 额度",
+            ));
         }
         // Only a non-credential fingerprint is retained; never serialize the account response.
         use std::hash::{Hash, Hasher};
@@ -332,12 +350,18 @@ impl Server {
         )?;
         let snapshot = usage::parse(&value, now()).map_err(|_| {
             storage::log("query_failed method=account/rateLimits/read category=接口响应格式异常");
-            "接口响应格式异常（额度字段缺失或不支持）".to_string()
+            ProviderError::from_message(
+                ErrorKind::Parse,
+                "接口响应格式异常（额度字段缺失或不支持）",
+            )
         })?;
-        Ok((snapshot, key))
+        Ok(FetchOutput {
+            snapshot: QuotaSnapshot::from(snapshot),
+            account_key: Some(key),
+        })
     }
 
-    pub fn drain_notifications(&mut self) -> Result<bool, String> {
+    pub fn drain_notifications(&mut self) -> Result<bool, ProviderError> {
         let mut notified = std::mem::take(&mut self.notified);
         loop {
             match self.lines.try_recv() {
@@ -347,16 +371,16 @@ impl Server {
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(_) => return Err("额度服务已退出".into()),
+                Err(_) => return Err(service_exited()),
             }
         }
         if self
             .child
             .try_wait()
-            .map_err(|_| "无法检查额度服务")?
+            .map_err(|_| ProviderError::from_message(ErrorKind::Internal, "无法检查额度服务"))?
             .is_some()
         {
-            return Err("额度服务已退出".into());
+            return Err(service_exited());
         }
         Ok(notified)
     }
@@ -369,17 +393,29 @@ fn is_notification(value: &Value) -> bool {
     )
 }
 
-fn response(value: &Value, id: u64) -> Option<Result<Value, String>> {
+fn request_timeout() -> ProviderError {
+    ProviderError::from_message(ErrorKind::Timeout, "网络超时（额度查询超时）")
+}
+
+fn service_exited() -> ProviderError {
+    ProviderError::from_message(ErrorKind::Internal, "额度服务已退出")
+}
+
+fn monitor_stopped() -> ProviderError {
+    ProviderError::from_message(ErrorKind::Internal, "监控已停止")
+}
+
+fn response(value: &Value, id: u64) -> Option<Result<Value, ProviderError>> {
     if value.get("id").and_then(Value::as_u64) != Some(id) {
         return None;
     }
     Some(if let Some(error) = value.get("error") {
-        Err(diagnostics::rpc(error).0.into())
+        let (kind, text, _) = diagnostics::rpc(error);
+        Err(ProviderError::from_message(kind, text))
     } else {
-        value
-            .get("result")
-            .cloned()
-            .ok_or("接口响应格式异常（额度响应不完整）".into())
+        value.get("result").cloned().ok_or_else(|| {
+            ProviderError::from_message(ErrorKind::Parse, "接口响应格式异常（额度响应不完整）")
+        })
     })
 }
 
@@ -393,6 +429,52 @@ impl Drop for Server {
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
+    }
+}
+
+/// Codex 平台适配器：复用既有 RPC、CLI 发现与 Job Object 进程回收。
+pub struct CodexProvider {
+    server: Option<Server>,
+}
+
+impl CodexProvider {
+    pub fn new() -> Self {
+        Self { server: None }
+    }
+}
+
+impl Provider for CodexProvider {
+    fn id(&self) -> &'static str {
+        "codex"
+    }
+    fn fetch(&mut self, ctx: &FetchCtx) -> Result<FetchOutput, ProviderError> {
+        if self.server.is_none() {
+            self.server = Some(Server::start_with_wake(
+                ctx.wake,
+                Some(ctx.stop.clone()),
+            )?);
+        }
+        self.server.as_mut().unwrap().read()
+    }
+    fn on_wake(&mut self) -> Result<bool, ProviderError> {
+        match self.server.as_mut() {
+            Some(server) => server.drain_notifications(),
+            None => Ok(false),
+        }
+    }
+    fn on_success(&mut self) {
+        if let Some(server) = self.server.as_mut() {
+            server.notified = false;
+        }
+    }
+    fn on_failure(&mut self, _error: &ProviderError) -> Option<String> {
+        let current = self
+            .server
+            .as_ref()
+            .and_then(|server| server.current_account.clone());
+        // 与改造前一致：失败后丢弃子进程，下次查询惰性重建。
+        self.server = None;
+        current
     }
 }
 
@@ -421,7 +503,8 @@ mod tests {
         )
         .unwrap()
         .unwrap_err();
-        assert!(!error.contains("SECRET"));
+        assert!(!error.message.contains("SECRET"));
+        assert_eq!(error.kind, ErrorKind::Unknown);
         assert!(response(&json!({"id":1}), 1).unwrap().is_err());
     }
 }

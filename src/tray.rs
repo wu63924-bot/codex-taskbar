@@ -1,7 +1,7 @@
 use crate::{
     codex,
     icon::{self, Icon},
-    usage::Snapshot,
+    provider::{QuotaSnapshot, window_kind},
 };
 use std::{
     mem::zeroed,
@@ -32,12 +32,12 @@ pub fn wide(text: &str) -> Vec<u16> {
 
 #[derive(Clone, Default)]
 pub struct View {
-    pub snapshot: Option<Snapshot>,
+    pub snapshot: Option<QuotaSnapshot>,
     pub error: Option<String>,
     pub unverified_cache: bool,
 }
 impl View {
-    pub fn usable(&self, now: u64) -> Option<&Snapshot> {
+    pub fn usable(&self, now: u64) -> Option<&QuotaSnapshot> {
         self.snapshot
             .as_ref()
             .filter(|s| now >= s.fetched_at && now - s.fetched_at <= 1800)
@@ -45,8 +45,7 @@ impl View {
     pub fn text(&self, now: u64) -> String {
         if let Some(s) = self.usable(now) {
             return s
-                .five_hour
-                .as_ref()
+                .window(window_kind::FIVE_HOUR)
                 .map(|w| format!("{:.0}", w.remaining.floor()))
                 .unwrap_or("--".into());
         }
@@ -84,23 +83,25 @@ impl View {
             } else if self.error.is_some() {
                 lines.push("正在使用缓存数据".into());
             }
+            let five = s.window(window_kind::FIVE_HOUR);
+            let weekly = s.window(window_kind::WEEKLY);
             lines.push(format!(
                 "5小时剩余：{}",
-                percent(s.five_hour.as_ref().map(|w| w.remaining))
+                percent(five.map(|w| w.remaining))
             ));
             lines.push(format!(
                 "本周剩余：{}",
-                percent(s.weekly.as_ref().map(|w| w.remaining))
+                percent(weekly.map(|w| w.remaining))
             ));
             lines.push(format!(
                 "5小时重置：{}",
-                local_time(s.five_hour.as_ref().and_then(|w| w.resets_at), false)
+                local_time(five.and_then(|w| w.resets_at), false)
             ));
             lines.push(format!(
                 "本周重置：{}",
-                local_time(s.weekly.as_ref().and_then(|w| w.resets_at), true)
+                local_time(weekly.and_then(|w| w.resets_at), true)
             ));
-            if s.weekly.as_ref().is_some_and(|w| w.remaining <= 0.0) {
+            if weekly.is_some_and(|w| w.remaining <= 0.0) {
                 lines.push("本周额度已耗尽".into());
             }
         } else if self.error.is_none() {
@@ -237,7 +238,7 @@ fn notify(hwnd: HWND, state: &mut State) {
     let Some(window) = state
         .view
         .usable(codex::now())
-        .and_then(|s| s.five_hour.as_ref())
+        .and_then(|s| s.window(window_kind::FIVE_HOUR))
     else {
         return;
     };
@@ -291,7 +292,7 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
                     0,
                     &format!(
                         "5小时剩余：{}",
-                        percent(s.five_hour.as_ref().map(|w| w.remaining))
+                        percent(s.window(window_kind::FIVE_HOUR).map(|w| w.remaining))
                     ),
                     MF_STRING | MF_GRAYED,
                 );
@@ -300,7 +301,7 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
                     0,
                     &format!(
                         "本周剩余：{}",
-                        percent(s.weekly.as_ref().map(|w| w.remaining))
+                        percent(s.window(window_kind::WEEKLY).map(|w| w.remaining))
                     ),
                     MF_STRING | MF_GRAYED,
                 );
@@ -570,7 +571,7 @@ mod tests {
     use super::*;
     #[test]
     fn stale_cache_does_not_appear_fresh() {
-        let s=crate::usage::parse(&serde_json::json!({"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":27}}}),100).unwrap();
+        let s=crate::provider::QuotaSnapshot::from(crate::usage::parse(&serde_json::json!({"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":27}}}),100).unwrap());
         let v = View {
             snapshot: Some(s),
             error: Some("更新失败".into()),
@@ -589,7 +590,7 @@ mod tests {
     }
     #[test]
     fn cached_tooltip_fits_native_limit() {
-        let s=crate::usage::parse(&serde_json::json!({"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":27,"resetsAt":1790931230},"secondary":{"windowDurationMins":10080,"usedPercent":39,"resetsAt":1791064657}}}),1790922863).unwrap();
+        let s=crate::provider::QuotaSnapshot::from(crate::usage::parse(&serde_json::json!({"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":27,"resetsAt":1790931230},"secondary":{"windowDurationMins":10080,"usedPercent":39,"resetsAt":1791064657}}}),1790922863).unwrap());
         let v = View {
             snapshot: Some(s),
             error: Some("认证失效（HTTP 401），请在 Codex 重新登录".into()),
