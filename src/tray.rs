@@ -2,6 +2,7 @@ use crate::{
     codex,
     icon::{self, Icon},
     provider::{QuotaSnapshot, window_kind},
+    taskbar::{PlatformData, Taskbar, WindowData},
     worker::{Views, Worker},
 };
 use std::{
@@ -29,10 +30,39 @@ const NOTIFICATIONS: usize = 102;
 const ABOUT: usize = 103;
 const EXIT: usize = 104;
 const ENABLE_OPENCODE: usize = 105;
-const MAIN_CODEX: usize = 110;
-const MAIN_OPENCODE: usize = 111;
+/// 图标窗口选项的菜单标识：每平台预留 10 个位置，顺序同 `supported_windows`。
+const WINDOW_CODEX: usize = 120;
+const WINDOW_OPENCODE: usize = 130;
+const WINDOW_CODEX_END: usize = WINDOW_CODEX + 9;
+const WINDOW_OPENCODE_END: usize = WINDOW_OPENCODE + 9;
 /// 通知区域提示文本上限（UTF-16 码元）。
 const TIP_LIMIT: usize = 127;
+/// 任务栏浮层的菜单标识。
+const TASKBAR_MODE_TRAY: usize = 140;
+const TASKBAR_MODE_ONLY: usize = 141;
+const TASKBAR_MODE_BOTH: usize = 142;
+const TASKBAR_LEFT: usize = 145;
+const TASKBAR_CENTER: usize = 146;
+const TASKBAR_RIGHT: usize = 147;
+const TASKBAR_FONT_10: usize = 150;
+const TASKBAR_FONT_12: usize = 151;
+const TASKBAR_FONT_14: usize = 152;
+const TASKBAR_FONT_16: usize = 153;
+const TASKBAR_FONT_UP: usize = 148;
+const TASKBAR_FONT_DOWN: usize = 149;
+const TASKBAR_COMPACT: usize = 155;
+const TASKBAR_COLORS: usize = 156;
+const TASKBAR_ALPHA_0: usize = 160;
+const TASKBAR_ALPHA_40: usize = 161;
+const TASKBAR_ALPHA_70: usize = 162;
+const TASKBAR_ALPHA_100: usize = 163;
+const TASKBAR_COUNTDOWN: usize = 165;
+const TASKBAR_PLATFORM_BASE: usize = 170;
+const TASKBAR_ORDER_BASE: usize = 180;
+const TASKBAR_PLATFORM_END: usize = TASKBAR_PLATFORM_BASE + 3;
+const TASKBAR_ORDER_END: usize = TASKBAR_ORDER_BASE + 3;
+/// 任务栏浮层的兜底校验周期（毫秒）：几何、自动隐藏与全屏状态。
+const TASKBAR_CHECK_MS: u32 = 5000;
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
@@ -49,10 +79,11 @@ impl View {
             .as_ref()
             .filter(|s| now >= s.fetched_at && now - s.fetched_at <= 1800)
     }
-    pub fn text(&self, now: u64) -> String {
+    /// 指定窗口的图标文本；窗口缺失时按可用性回退到占位符。
+    pub fn text_for(&self, kind: &str, now: u64) -> String {
         if let Some(s) = self.usable(now) {
             return s
-                .window(window_kind::FIVE_HOUR)
+                .window(kind)
                 .map(|w| format!("{:.0}", w.remaining.floor()))
                 .unwrap_or("--".into());
         }
@@ -163,19 +194,83 @@ fn platform_label(id: &str) -> &str {
 fn supports_reset(id: &str) -> bool {
     matches!(id, "codex")
 }
-/// 平台 id → 菜单标识。
-fn main_menu_id(id: &str) -> usize {
-    match id {
-        "opencode" => MAIN_OPENCODE,
-        _ => MAIN_CODEX,
+/// 该平台图标可选窗口。
+fn supported_windows(platform: &str) -> &'static [&'static str] {
+    if platform == "opencode" {
+        &[
+            window_kind::FIVE_HOUR,
+            window_kind::WEEKLY,
+            window_kind::MONTHLY,
+        ]
+    } else {
+        &[window_kind::FIVE_HOUR, window_kind::WEEKLY]
     }
 }
-/// 菜单标识 → 平台 id。
-fn menu_platform(item: usize) -> &'static str {
-    match item {
-        MAIN_OPENCODE => "opencode",
-        _ => "codex",
+/// 平台默认显示的窗口：Codex 五小时，OpenCode Go 本月。
+fn default_window(platform: &str) -> &'static str {
+    if platform == "opencode" {
+        window_kind::MONTHLY
+    } else {
+        window_kind::FIVE_HOUR
     }
+}
+/// 平台在图标里实际显示的窗口；设置值缺失或非法时回退到默认窗口。
+fn icon_kind<'a>(settings: &'a crate::storage::Settings, platform: &str) -> &'a str {
+    settings
+        .icon_windows
+        .get(platform)
+        .map(String::as_str)
+        .filter(|kind| supported_windows(platform).contains(kind))
+        .unwrap_or_else(|| default_window(platform))
+}
+/// 图标文本：单平台与改造前逐字一致，多平台按平台顺序每平台一行。
+fn icon_text(views: &Views, settings: &crate::storage::Settings, now: u64) -> String {
+    if views.platforms.is_empty() {
+        return View::default().text_for(default_window("codex"), now);
+    }
+    views
+        .platforms
+        .iter()
+        .map(|platform| platform.view.text_for(icon_kind(settings, platform.id), now))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+/// 任一平台处于错误或缓存状态时，图标带告警条。
+fn icon_stale(views: &Views, now: u64) -> bool {
+    views.platforms.iter().any(|platform| {
+        let view = &platform.view;
+        view.error.is_some()
+            || view.unverified_cache
+            || (view.snapshot.is_some() && view.usable(now).is_none())
+    })
+}
+/// 窗口 kind 在菜单里的文案。
+fn window_label(kind: &str) -> &'static str {
+    match kind {
+        window_kind::WEEKLY => "本周剩余",
+        window_kind::MONTHLY => "本月剩余",
+        _ => "5小时剩余",
+    }
+}
+/// 图标窗口选项的平台分组菜单标识。
+fn window_menu_id(platform: &str, index: usize) -> usize {
+    if platform == "opencode" {
+        WINDOW_OPENCODE + index
+    } else {
+        WINDOW_CODEX + index
+    }
+}
+/// 菜单标识 → (平台, 窗口)。
+fn window_choice(item: usize) -> Option<(&'static str, &'static str)> {
+    let (platform, index) = match item {
+        WINDOW_CODEX..=WINDOW_CODEX_END => ("codex", item - WINDOW_CODEX),
+        WINDOW_OPENCODE..=WINDOW_OPENCODE_END => ("opencode", item - WINDOW_OPENCODE),
+        _ => return None,
+    };
+    supported_windows(platform)
+        .get(index)
+        .copied()
+        .map(|kind| (platform, kind))
 }
 /// 分组标题；默认单平台沿用原有标题，保持界面等价。
 fn menu_title(id: &str, single: bool) -> String {
@@ -183,15 +278,6 @@ fn menu_title(id: &str, single: bool) -> String {
         return "Codex Usage".into();
     }
     platform_label(id).into()
-}
-/// 主平台 id：设置值不可用（平台被禁用）时回退到第一个可用平台。
-fn main_id(views: &Views, configured: &str) -> Option<&'static str> {
-    views
-        .platforms
-        .iter()
-        .find(|platform| platform.id == configured)
-        .or_else(|| views.platforms.first())
-        .map(|platform| platform.id)
 }
 /// 按 UTF-16 码元把多行文本压进提示上限；整行保留或整行丢弃，不做半行截断。
 fn fit(lines: &[String]) -> String {
@@ -212,19 +298,16 @@ fn fit(lines: &[String]) -> String {
     }
     kept.join("\n")
 }
-/// 组合 Tooltip：单平台与改造前逐字一致；多平台先给每个平台一行摘要，再展开主平台明细，
+/// 组合 Tooltip：单平台与改造前逐字一致；多平台先给每个平台一行摘要，再展开首个平台明细，
 /// 这样即使突破提示上限被截断，两个平台的核心数值也总在前面。
-fn views_tooltip(views: &Views, now: u64, configured: &str) -> String {
-    let Some(main) = main_id(views, configured) else {
-        return "Codex Usage".into();
-    };
-    let Some(primary) = views.view(main) else {
+fn views_tooltip(views: &Views, now: u64) -> String {
+    let Some(primary) = views.platforms.first() else {
         return "Codex Usage".into();
     };
     let mut lines = Vec::with_capacity(views.platforms.len() * 4 + 8);
     if views.platforms.len() == 1 {
         lines.push("Codex Usage".to_string());
-        lines.extend(primary.tooltip_lines(now));
+        lines.extend(primary.view.tooltip_lines(now));
         return fit(&lines);
     }
     for platform in &views.platforms {
@@ -234,8 +317,8 @@ fn views_tooltip(views: &Views, now: u64, configured: &str) -> String {
             platform.view.summary(now)
         ));
     }
-    lines.push(platform_label(main).to_string());
-    lines.extend(primary.tooltip_lines(now));
+    lines.push(platform_label(primary.id).to_string());
+    lines.extend(primary.view.tooltip_lines(now));
     fit(&lines)
 }
 pub fn percent(value: Option<f64>) -> String {
@@ -270,6 +353,123 @@ pub fn local_time(timestamp: Option<i64>, date: bool) -> String {
         }
     }
 }
+/// 平台在任务栏上的短标签；平台专属文案只在本模块维护。
+fn short_label(id: &str) -> &str {
+    match id {
+        "codex" => "GPT",
+        "opencode" => "Go",
+        other => other,
+    }
+}
+/// 周期在任务栏上的短标签。
+fn window_short(kind: &str) -> &'static str {
+    match kind {
+        window_kind::WEEKLY => "周",
+        window_kind::MONTHLY => "月",
+        _ => "5h",
+    }
+}
+/// 任务栏展示数据：顺序与可见性来自设置，窗口集合来自平台能力声明。
+fn taskbar_data(views: &Views, settings: &crate::storage::Settings, now: u64) -> Vec<PlatformData> {
+    let taskbar = &settings.taskbar;
+    let mut order: Vec<&str> = Vec::new();
+    for id in &taskbar.order {
+        if views.view(id).is_some() && !order.contains(&id.as_str()) {
+            order.push(id);
+        }
+    }
+    for platform in &views.platforms {
+        if !order.contains(&platform.id) {
+            order.push(platform.id);
+        }
+    }
+    // Views 为空表示 worker 尚未发布：仍按启用平台给出占位，避免浮层完全不出现。
+    if order.is_empty() {
+        order.push("codex");
+        if settings.opencode_enabled {
+            order.push("opencode");
+        }
+    }
+    let mut data = Vec::new();
+    for id in order {
+        if !taskbar.shows(id) {
+            continue;
+        }
+        let view = views.view(id);
+        let usable = view.and_then(|view| view.usable(now));
+        let windows = supported_windows(id)
+            .iter()
+            .map(|kind| {
+                let window = usable.and_then(|snapshot| snapshot.window(kind));
+                WindowData {
+                    label: window_short(kind).into(),
+                    remaining: window.map(|w| w.remaining),
+                    resets_at: window.and_then(|w| w.resets_at),
+                }
+            })
+            .collect();
+        data.push(PlatformData {
+            short: short_label(id).into(),
+            name: platform_label(id).into(),
+            windows,
+            updated_at: view
+                .and_then(|view| view.snapshot.as_ref())
+                .map(|snapshot| snapshot.fetched_at as i64),
+            stale: usable.is_none(),
+        });
+    }
+    data
+}
+/// 创建（必要时）并刷新任务栏浮层；创建失败时回退托盘模式，避免没有任何入口。
+unsafe fn taskbar_sync(hwnd: HWND, state: &mut State) {
+    unsafe {
+        if !state.settings.taskbar.shows_taskbar() {
+            state.taskbar = None;
+            return;
+        }
+        if state.taskbar.is_none() {
+            state.taskbar = Taskbar::attach(hwnd);
+            if state.taskbar.is_none() {
+                crate::storage::log("taskbar_attach_failed fallback=tray");
+                let mut next = state.settings.clone();
+                next.taskbar.mode = "tray".into();
+                save_settings(hwnd, state, next);
+                return;
+            }
+        }
+        let now = codex::now();
+        let data = taskbar_data(&state.views, &state.settings, now);
+        if let Some(taskbar) = &mut state.taskbar {
+            taskbar.sync(&data, &state.settings.taskbar, now as i64);
+        }
+    }
+}
+/// 任务栏设置变更：保存后重建/刷新浮层，并按新模式同步托盘图标。
+unsafe fn apply_taskbar(hwnd: HWND, state: &mut State, next: crate::storage::Settings) {
+    unsafe {
+        if save_settings(hwnd, state, next) {
+            taskbar_sync(hwnd, state);
+            let _ = update(hwnd, state);
+        }
+    }
+}
+unsafe fn taskbar_details(hwnd: HWND, state: &State) {
+    unsafe {
+        let now = codex::now();
+        let data = taskbar_data(&state.views, &state.settings, now);
+        let text = if data.is_empty() {
+            "暂无可显示的额度数据".to_string()
+        } else {
+            crate::taskbar::details(&data, &state.settings.taskbar, now as i64)
+        };
+        MessageBoxW(
+            hwnd,
+            wide(&text).as_ptr(),
+            wide("额度详情").as_ptr(),
+            MB_OK,
+        );
+    }
+}
 struct State {
     views: Views,
     icon: Option<Icon>,
@@ -281,6 +481,7 @@ struct State {
     shared: Arc<Mutex<crate::storage::Settings>>,
     notice_period: Option<i64>,
     notice_mask: u8,
+    taskbar: Option<Taskbar>,
 }
 fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut d: NOTIFYICONDATAW = unsafe { zeroed() };
@@ -290,14 +491,27 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     d
 }
 fn update(hwnd: HWND, state: &mut State) -> Result<(), String> {
+    // 仅任务栏模式且浮层已可见时不注册托盘图标；浮层不可用时保留图标作为操作入口。
+    let tray_needed = state.settings.taskbar.shows_tray()
+        || state
+            .taskbar
+            .as_ref()
+            .is_none_or(|taskbar| !taskbar.visible());
+    if !tray_needed {
+        if state.registered {
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &data(hwnd));
+            }
+            state.registered = false;
+            state.icon = None;
+            state.signature = (String::new(), false, 0);
+        }
+        return Ok(());
+    }
     let now = codex::now();
     let size = tray_size(hwnd);
-    let main = state.settings.main_platform.clone();
-    let view = state.views.primary(&main).cloned().unwrap_or_default();
-    let stale = view.error.is_some()
-        || view.unverified_cache
-        || (view.snapshot.is_some() && view.usable(now).is_none());
-    let signature = (view.text(now), stale, size);
+    let stale = icon_stale(&state.views, now);
+    let signature = (icon_text(&state.views, &state.settings, now), stale, size);
     let replacement = if state.icon.is_none() || signature != state.signature {
         Some(icon::render(&signature.0, size, stale)?)
     } else {
@@ -307,7 +521,7 @@ fn update(hwnd: HWND, state: &mut State) -> Result<(), String> {
     d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     d.uCallbackMessage = CALLBACK;
     d.hIcon = replacement.as_ref().or(state.icon.as_ref()).unwrap().0;
-    let tip: Vec<u16> = views_tooltip(&state.views, now, &main)
+    let tip: Vec<u16> = views_tooltip(&state.views, now)
         .encode_utf16()
         .take(TIP_LIMIT)
         .collect();
@@ -369,12 +583,9 @@ fn notify(hwnd: HWND, state: &mut State) {
     if !state.settings.notifications {
         return;
     }
-    let Some(main) = main_id(&state.views, &state.settings.main_platform) else {
-        return;
-    };
     let Some((period, remaining)) = state
         .views
-        .view(main)
+        .view("codex")
         .filter(|view| view.error.is_none() && !view.unverified_cache)
         .and_then(|view| view.usable(codex::now()))
         .and_then(|s| s.window(window_kind::FIVE_HOUR))
@@ -398,7 +609,7 @@ fn notify(hwnd: HWND, state: &mut State) {
     let mut d = data(hwnd);
     d.uFlags = NIF_INFO;
     d.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
-    let title = wide(&format!("{} 额度提醒", platform_label(main)));
+    let title = wide(&format!("{} 额度提醒", platform_label("codex")));
     d.szInfoTitle[..title.len()].copy_from_slice(&title);
     let message = wide(&format!("5小时剩余：{}", percent(Some(remaining))));
     d.szInfo[..message.len()].copy_from_slice(&message);
@@ -506,7 +717,6 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
             let state = &*pointer;
             let now = codex::now();
             let single = state.views.platforms.len() <= 1;
-            let main = main_id(&state.views, &state.settings.main_platform);
             if state.views.platforms.is_empty() {
                 append(m, 0, "Codex Usage", MF_STRING | MF_GRAYED);
             }
@@ -541,21 +751,163 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
                         0
                     },
             );
-            let p = CreatePopupMenu();
+            let w = CreatePopupMenu();
             for platform in &state.views.platforms {
+                let sub = CreatePopupMenu();
+                let current = icon_kind(&state.settings, platform.id);
+                for (index, kind) in supported_windows(platform.id).iter().enumerate() {
+                    append(
+                        sub,
+                        window_menu_id(platform.id, index),
+                        window_label(kind),
+                        MF_STRING
+                            | if current == *kind {
+                                MF_CHECKED
+                            } else {
+                                0
+                            },
+                    );
+                }
+                append(w, sub as usize, platform_label(platform.id), MF_POPUP);
+            }
+            append(m, w as usize, "图标显示窗口", MF_POPUP);
+            let t = CreatePopupMenu();
+            let mode = state.settings.taskbar.mode();
+            for (id, text, value) in [
+                (TASKBAR_MODE_TRAY, "仅系统托盘", "tray"),
+                (TASKBAR_MODE_ONLY, "仅任务栏", "taskbar"),
+                (TASKBAR_MODE_BOTH, "两者同时", "both"),
+            ] {
                 append(
-                    p,
-                    main_menu_id(platform.id),
-                    platform_label(platform.id),
-                    MF_STRING
-                        | if main == Some(platform.id) {
-                            MF_CHECKED
-                        } else {
-                            0
-                        },
+                    t,
+                    id,
+                    text,
+                    MF_STRING | if mode == value { MF_CHECKED } else { 0 },
                 );
             }
-            append(m, p as usize, "主图标平台", MF_POPUP);
+            append(t, 0, "", MF_SEPARATOR);
+            let a = CreatePopupMenu();
+            let anchor = state.settings.taskbar.anchor();
+            for (id, text, value) in [
+                (TASKBAR_LEFT, "居左", "left"),
+                (TASKBAR_CENTER, "居中", "center"),
+                (TASKBAR_RIGHT, "居右", "right"),
+            ] {
+                append(
+                    a,
+                    id,
+                    text,
+                    MF_STRING | if anchor == value { MF_CHECKED } else { 0 },
+                );
+            }
+            append(t, a as usize, "显示位置", MF_POPUP);
+            let f = CreatePopupMenu();
+            let font = state.settings.taskbar.font_size();
+            for (id, value) in [
+                (TASKBAR_FONT_10, 10u8),
+                (TASKBAR_FONT_12, 12),
+                (TASKBAR_FONT_14, 14),
+                (TASKBAR_FONT_16, 16),
+            ] {
+                append(
+                    f,
+                    id,
+                    &format!("{value} 号"),
+                    MF_STRING | if font == value { MF_CHECKED } else { 0 },
+                );
+            }
+            append(f, 0, "+", MF_SEPARATOR);
+            append(
+                f,
+                TASKBAR_FONT_DOWN,
+                "减小字号",
+                MF_STRING | if font == 10 { MF_GRAYED } else { 0 },
+            );
+            append(
+                f,
+                TASKBAR_FONT_UP,
+                "增大字号",
+                MF_STRING | if font == 16 { MF_GRAYED } else { 0 },
+            );
+            append(t, f as usize, "字体大小", MF_POPUP);
+            append(
+                t,
+                TASKBAR_COMPACT,
+                "简洁模式",
+                MF_STRING
+                    | if state.settings.taskbar.compact {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+            );
+            append(
+                t,
+                TASKBAR_COLORS,
+                "彩色额度",
+                MF_STRING
+                    | if state.settings.taskbar.colors {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+            );
+            let shade = CreatePopupMenu();
+            let current = state.settings.taskbar.alpha();
+            for (id, text, value) in [
+                (TASKBAR_ALPHA_0, "完全透明", 0u8),
+                (TASKBAR_ALPHA_40, "40%", 102),
+                (TASKBAR_ALPHA_70, "70%", 179),
+                (TASKBAR_ALPHA_100, "不透明", 200),
+            ] {
+                append(
+                    shade,
+                    id,
+                    text,
+                    MF_STRING | if current == value { MF_CHECKED } else { 0 },
+                );
+            }
+            append(t, shade as usize, "背景透明度", MF_POPUP);
+            append(
+                t,
+                TASKBAR_COUNTDOWN,
+                "恢复倒计时",
+                MF_STRING
+                    | if state.settings.taskbar.countdown {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+            );
+            let v = CreatePopupMenu();
+            for (index, platform) in state.views.platforms.iter().enumerate() {
+                let shown = state.settings.taskbar.shows(platform.id);
+                append(
+                    v,
+                    TASKBAR_PLATFORM_BASE + index,
+                    platform_label(platform.id),
+                    MF_STRING | if shown { MF_CHECKED } else { 0 },
+                );
+            }
+            append(t, v as usize, "显示平台", MF_POPUP);
+            let o = CreatePopupMenu();
+            let first = state
+                .settings
+                .taskbar
+                .order
+                .first()
+                .map(String::as_str);
+            for (index, platform) in state.views.platforms.iter().enumerate() {
+                let leading = first == Some(platform.id) || (first.is_none() && index == 0);
+                append(
+                    o,
+                    TASKBAR_ORDER_BASE + index,
+                    &format!("{} 在前", platform_label(platform.id)),
+                    MF_STRING | if leading { MF_CHECKED } else { 0 },
+                );
+            }
+            append(t, o as usize, "平台顺序", MF_POPUP);
+            append(m, t as usize, "任务栏显示", MF_POPUP);
             let n = CreatePopupMenu();
             append(
                 n,
@@ -630,15 +982,114 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
                     }
                 }
             }
-            MAIN_CODEX | MAIN_OPENCODE => {
-                let target = menu_platform(selected);
-                if state.settings.main_platform != target {
+            WINDOW_CODEX..=WINDOW_CODEX_END | WINDOW_OPENCODE..=WINDOW_OPENCODE_END => {
+                if let Some((platform, kind)) = window_choice(selected) {
                     let mut next = state.settings.clone();
-                    next.main_platform = target.to_string();
-                    if save_settings(hwnd, state, next) {
-                        state.icon = None;
-                        let _ = update(hwnd, state);
+                    if next.icon_windows.get(platform).map(String::as_str) != Some(kind) {
+                        next.icon_windows.insert(platform.to_string(), kind.to_string());
+                        if save_settings(hwnd, state, next) {
+                            state.icon = None;
+                            let _ = update(hwnd, state);
+                        }
                     }
+                }
+            }
+            TASKBAR_MODE_TRAY | TASKBAR_MODE_ONLY | TASKBAR_MODE_BOTH => {
+                let mut next = state.settings.clone();
+                next.taskbar.mode = match selected {
+                    TASKBAR_MODE_ONLY => "taskbar",
+                    TASKBAR_MODE_BOTH => "both",
+                    _ => "tray",
+                }
+                .into();
+                apply_taskbar(hwnd, state, next);
+            }
+            TASKBAR_LEFT | TASKBAR_CENTER | TASKBAR_RIGHT => {
+                let mut next = state.settings.clone();
+                next.taskbar.anchor = match selected {
+                    TASKBAR_LEFT => "left",
+                    TASKBAR_RIGHT => "right",
+                    _ => "center",
+                }
+                .into();
+                apply_taskbar(hwnd, state, next);
+            }
+            TASKBAR_FONT_UP | TASKBAR_FONT_DOWN => {
+                let mut next = state.settings.clone();
+                next.taskbar.font_size = next.taskbar.stepped(selected == TASKBAR_FONT_UP);
+                apply_taskbar(hwnd, state, next);
+            }
+            TASKBAR_FONT_10..=TASKBAR_FONT_16 => {
+                let mut next = state.settings.clone();
+                next.taskbar.font_size = match selected {
+                    TASKBAR_FONT_10 => 10,
+                    TASKBAR_FONT_14 => 14,
+                    TASKBAR_FONT_16 => 16,
+                    _ => 12,
+                };
+                apply_taskbar(hwnd, state, next);
+            }
+            TASKBAR_ALPHA_0..=TASKBAR_ALPHA_100 => {
+                let mut next = state.settings.clone();
+                next.taskbar.background_alpha = match selected {
+                    TASKBAR_ALPHA_0 => 0,
+                    TASKBAR_ALPHA_40 => 102,
+                    TASKBAR_ALPHA_70 => 179,
+                    _ => 200,
+                };
+                apply_taskbar(hwnd, state, next);
+            }
+            TASKBAR_COMPACT | TASKBAR_COLORS | TASKBAR_COUNTDOWN => {
+                let mut next = state.settings.clone();
+                match selected {
+                    TASKBAR_COMPACT => next.taskbar.compact = !next.taskbar.compact,
+                    TASKBAR_COLORS => next.taskbar.colors = !next.taskbar.colors,
+                    _ => next.taskbar.countdown = !next.taskbar.countdown,
+                }
+                apply_taskbar(hwnd, state, next);
+            }
+            TASKBAR_PLATFORM_BASE..=TASKBAR_PLATFORM_END => {
+                let index = selected - TASKBAR_PLATFORM_BASE;
+                if let Some(platform) = state.views.platforms.get(index) {
+                    let id = platform.id.to_string();
+                    let mut next = state.settings.clone();
+                    if next.taskbar.hidden.iter().any(|hidden| hidden == &id) {
+                        next.taskbar.hidden.retain(|hidden| hidden != &id);
+                    } else {
+                        next.taskbar.hidden.push(id);
+                    }
+                    // 至少保留一个平台，避免出现空浮层。
+                    let visible = state
+                        .views
+                        .platforms
+                        .iter()
+                        .filter(|platform| next.taskbar.shows(platform.id))
+                        .count();
+                    if visible > 0 {
+                        apply_taskbar(hwnd, state, next);
+                    }
+                }
+            }
+            TASKBAR_ORDER_BASE..=TASKBAR_ORDER_END => {
+                let index = selected - TASKBAR_ORDER_BASE;
+                if let Some(platform) = state.views.platforms.get(index) {
+                    let mut next = state.settings.clone();
+                    next.taskbar.order = state
+                        .views
+                        .platforms
+                        .iter()
+                        .map(|platform| platform.id.to_string())
+                        .collect();
+                    if let Some(position) = next
+                        .taskbar
+                        .order
+                        .iter()
+                        .position(|id| id == platform.id)
+                    {
+                        let id = next.taskbar.order.remove(position);
+                        next.taskbar.order.insert(0, id);
+                    }
+                    apply_taskbar(hwnd, state, next);
                 }
             }
             ABOUT => {
@@ -672,6 +1123,7 @@ unsafe extern "system" fn procedure(
         if message == state.taskbar_created {
             state.registered = false;
             state.icon = None;
+            taskbar_sync(hwnd, state);
             if update(hwnd, state).is_err() {
                 SetTimer(hwnd, 4, 2000, None);
             }
@@ -682,13 +1134,23 @@ unsafe extern "system" fn procedure(
                 if let Some(w) = &state.worker {
                     state.views = w.control.views.lock().unwrap().clone();
                 }
+                taskbar_sync(hwnd, state);
                 let _ = update(hwnd, state);
                 notify(hwnd, state);
                 0
             }
             WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 state.icon = None;
+                taskbar_sync(hwnd, state);
                 let _ = update(hwnd, state);
+                0
+            }
+            crate::taskbar::ACTION => {
+                match crate::taskbar::action(wparam) {
+                    Some(crate::taskbar::Action::Details) => taskbar_details(hwnd, state),
+                    Some(crate::taskbar::Action::Menu) => menu(hwnd, p),
+                    None => {}
+                }
                 0
             }
             CALLBACK => {
@@ -708,6 +1170,9 @@ unsafe extern "system" fn procedure(
                     DestroyWindow(hwnd);
                 } else if wparam == 4 {
                     KillTimer(hwnd, 4);
+                    let _ = update(hwnd, state);
+                } else if wparam == 5 {
+                    taskbar_sync(hwnd, state);
                     let _ = update(hwnd, state);
                 } else {
                     let _ = update(hwnd, state);
@@ -778,6 +1243,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
             shared: shared.clone(),
             notice_period: None,
             notice_mask: 0,
+            taskbar: None,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state) as *mut State as isize);
         if let Err(e) = update(hwnd, &mut state) {
@@ -789,6 +1255,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
         } else {
             state.worker = Some(Worker::start(hwnd as usize, shared)?);
             SetTimer(hwnd, 2, 60000, None);
+            SetTimer(hwnd, 5, TASKBAR_CHECK_MS, None);
         }
         if std::env::args().any(|a| a == "--monitor-smoke") {
             SetTimer(hwnd, 3, 130000, None);
@@ -868,10 +1335,10 @@ mod tests {
     fn stale_cache_does_not_appear_fresh() {
         let mut v = codex_view(27, 100);
         v.error = Some("更新失败".into());
-        assert_eq!(v.text(101), "73");
-        assert!(views_tooltip(&views(vec![("codex", v.clone())]), 101, "codex").contains("缓存"));
-        assert_eq!(v.text(1901), "--");
-        assert!(views_tooltip(&views(vec![("codex", v)]), 1901, "codex").contains("过期"));
+        assert_eq!(v.text_for(window_kind::FIVE_HOUR, 101), "73");
+        assert!(views_tooltip(&views(vec![("codex", v.clone())]), 101).contains("缓存"));
+        assert_eq!(v.text_for(window_kind::FIVE_HOUR, 1901), "--");
+        assert!(views_tooltip(&views(vec![("codex", v)]), 1901).contains("过期"));
     }
 
     #[test]
@@ -894,7 +1361,7 @@ mod tests {
             error: Some("认证失效（HTTP 401），请在 Codex 重新登录".into()),
             unverified_cache: true,
         };
-        let tip = views_tooltip(&views(vec![("codex", v)]), 1790924764, "codex");
+        let tip = views_tooltip(&views(vec![("codex", v)]), 1790924764);
         assert!(tip.lines().nth(2).unwrap().starts_with("缓存更新："));
         // Cache time must survive native truncation even when an error is present.
         let visible = String::from_utf16_lossy(&tip.encode_utf16().take(127).collect::<Vec<_>>());
@@ -912,7 +1379,7 @@ mod tests {
             (window_kind::FIVE_HOUR, 98.0, Some(1795748415)),
             (window_kind::WEEKLY, 78.0, Some(1796214972)),
         ]));
-        let tip = views_tooltip(&views(vec![("codex", view)]), 101, "codex");
+        let tip = views_tooltip(&views(vec![("codex", view)]), 101);
         assert!(tip.starts_with("Codex Usage\n"));
         assert!(tip.contains("5小时剩余：98%"));
         assert!(tip.contains("本周剩余：78%"));
@@ -931,34 +1398,151 @@ mod tests {
             (window_kind::MONTHLY, 91.0, None),
         ]));
         let all = views(vec![("codex", codex), ("opencode", opencode)]);
-        let tip = views_tooltip(&all, 101, "codex");
+        let tip = views_tooltip(&all, 101);
         let lines: Vec<&str> = tip.lines().collect();
         assert_eq!(lines[0], "Codex：5小时 98% · 本周 78%");
         assert_eq!(lines[1], "OpenCode Go：5小时 85% · 本周 62% · 本月 91%");
         assert_eq!(lines[2], "Codex");
-        // 主平台切到 OpenCode Go 后摘要顺序不变，明细层跟随主平台。
-        let switched = views_tooltip(&all, 101, "opencode");
-        let lines: Vec<&str> = switched.lines().collect();
-        assert_eq!(lines[0], "Codex：5小时 98% · 本周 78%");
-        assert!(lines.contains(&"OpenCode Go"));
-        assert!(switched.contains("本月剩余：91%"));
-        assert!(switched.encode_utf16().count() <= TIP_LIMIT);
+        // 明细层固定展开首个平台，图标窗口选择不影响摘要顺序。
+        assert!(!tip.contains("本月剩余"));
+        assert!(tip.encode_utf16().count() <= TIP_LIMIT);
     }
 
     #[test]
-    fn main_platform_falls_back_when_disabled() {
-        let all = views(vec![("codex", codex_view(10, 100))]);
-        assert_eq!(main_id(&all, "opencode"), Some("codex"));
-        assert_eq!(main_id(&all, "codex"), Some("codex"));
-        assert_eq!(main_id(&Views::default(), "codex"), None);
+    fn tooltip_detail_follows_first_platform() {
         let only = views(vec![(
             "opencode",
             ok(snapshot(&[(window_kind::FIVE_HOUR, 85.0, None)])),
         )]);
-        assert!(views_tooltip(&only, 101, "opencode").starts_with("Codex Usage\n"));
+        assert!(views_tooltip(&only, 101).starts_with("Codex Usage\n"));
+        assert_eq!(views_tooltip(&Views::default(), 101), "Codex Usage");
+        assert!(views_tooltip(&only, 1901).contains("过期"));
         assert_eq!(
-            only.primary("opencode").map(|v| v.text(101)),
-            Some("85".into())
+            only.platforms[0].view.text_for(window_kind::FIVE_HOUR, 101),
+            "85"
+        );
+        assert_eq!(
+            only.platforms[0].view.text_for(window_kind::WEEKLY, 101),
+            "--"
+        );
+    }
+
+    #[test]
+    fn icon_text_shows_one_line_per_enabled_platform() {
+        let settings = crate::storage::Settings::default();
+        let single = views(vec![(
+            "codex",
+            ok(snapshot(&[(window_kind::FIVE_HOUR, 98.0, None)])),
+        )]);
+        assert_eq!(icon_text(&single, &settings, 101), "98");
+        let both = views(vec![
+            (
+                "codex",
+                ok(snapshot(&[
+                    (window_kind::FIVE_HOUR, 98.0, None),
+                    (window_kind::WEEKLY, 78.0, None),
+                ])),
+            ),
+            (
+                "opencode",
+                ok(snapshot(&[
+                    (window_kind::FIVE_HOUR, 67.0, None),
+                    (window_kind::WEEKLY, 60.0, None),
+                    (window_kind::MONTHLY, 15.0, None),
+                ])),
+            ),
+        ]);
+        // Codex 默认五小时、OpenCode Go 默认本月；两行顺序与平台顺序一致。
+        assert_eq!(icon_text(&both, &settings, 101), "98\n15");
+        assert!(!icon_stale(&both, 101));
+        assert_eq!(icon_text(&Views::default(), &settings, 101), "··");
+        let errored = views(vec![
+            (
+                "codex",
+                ok(snapshot(&[(window_kind::FIVE_HOUR, 98.0, None)])),
+            ),
+            (
+                "opencode",
+                View {
+                    snapshot: None,
+                    error: Some("网络超时".into()),
+                    unverified_cache: false,
+                },
+            ),
+        ]);
+        assert!(icon_stale(&errored, 101));
+        assert_eq!(icon_text(&errored, &settings, 101), "98\n!");
+        let pending = views(vec![
+            (
+                "codex",
+                ok(snapshot(&[(window_kind::FIVE_HOUR, 98.0, None)])),
+            ),
+            ("opencode", View::default()),
+        ]);
+        assert_eq!(icon_text(&pending, &settings, 101), "98\n··");
+    }
+
+    #[test]
+    fn icon_window_setting_selects_per_platform_window() {
+        let both = views(vec![
+            (
+                "codex",
+                ok(snapshot(&[
+                    (window_kind::FIVE_HOUR, 98.0, None),
+                    (window_kind::WEEKLY, 78.0, None),
+                ])),
+            ),
+            (
+                "opencode",
+                ok(snapshot(&[
+                    (window_kind::FIVE_HOUR, 67.0, None),
+                    (window_kind::WEEKLY, 60.0, None),
+                    (window_kind::MONTHLY, 15.0, None),
+                ])),
+            ),
+        ]);
+        let mut settings = crate::storage::Settings::default();
+        for (platform, kind) in [
+            ("codex", window_kind::WEEKLY),
+            ("opencode", window_kind::FIVE_HOUR),
+        ] {
+            settings.icon_windows.insert(platform.into(), kind.into());
+        }
+        assert_eq!(icon_text(&both, &settings, 101), "78\n67");
+        // 不支持的窗口名回退到平台默认窗口，非法值不参与渲染。
+        let mut broken = crate::storage::Settings::default();
+        broken
+            .icon_windows
+            .insert("codex".into(), window_kind::MONTHLY.into());
+        broken
+            .icon_windows
+            .insert("opencode".into(), "week".into());
+        assert_eq!(icon_kind(&broken, "codex"), window_kind::FIVE_HOUR);
+        assert_eq!(icon_kind(&broken, "opencode"), window_kind::MONTHLY);
+        assert_eq!(icon_text(&both, &broken, 101), "98\n15");
+    }
+
+    #[test]
+    fn window_menu_ids_round_trip_to_kind() {
+        for platform in ["codex", "opencode"] {
+            for (index, kind) in supported_windows(platform).iter().enumerate() {
+                assert_eq!(
+                    window_choice(window_menu_id(platform, index)),
+                    Some((platform, *kind))
+                );
+                assert!(!window_label(kind).is_empty());
+            }
+        }
+        assert_eq!(window_choice(119), None);
+        // 每平台只暴露自己的窗口：Codex 无本月，越界索引不落到任何窗口。
+        assert_eq!(window_choice(121), Some(("codex", window_kind::WEEKLY)));
+        assert_eq!(window_choice(122), None);
+        assert_eq!(window_choice(132), Some(("opencode", window_kind::MONTHLY)));
+        assert_eq!(window_choice(139), None);
+        assert_eq!(window_choice(REFRESH), None);
+        assert_eq!(
+            window_choice(window_menu_id("codex", 0)),
+            Some(("codex", window_kind::FIVE_HOUR))
         );
     }
 
@@ -980,7 +1564,7 @@ mod tests {
             error: Some("未配置 OPENCODE_API_KEY".into()),
             unverified_cache: false,
         };
-        assert_eq!(view.text(101), "--");
+        assert_eq!(view.text_for(window_kind::FIVE_HOUR, 101), "--");
         assert_eq!(view.summary(101), "未配置 OPENCODE_API_KEY");
     }
 
@@ -991,5 +1575,45 @@ mod tests {
         let long = "字".repeat(200);
         let tip = fit(&[long]);
         assert_eq!(tip.encode_utf16().count(), TIP_LIMIT);
+    }
+
+    #[test]
+    fn taskbar_data_follows_order_and_visibility() {
+        let mut settings = crate::storage::Settings {
+            opencode_enabled: true,
+            ..Default::default()
+        };
+        settings.taskbar.order = vec!["opencode".into()];
+        let data = views(vec![
+            (
+                "codex",
+                ok(snapshot(&[(window_kind::FIVE_HOUR, 92.0, Some(50))])),
+            ),
+            (
+                "opencode",
+                ok(snapshot(&[(window_kind::MONTHLY, 18.0, None)])),
+            ),
+        ]);
+        let ordered = taskbar_data(&data, &settings, 200);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].short, "Go");
+        assert_eq!(ordered[1].short, "GPT");
+        assert_eq!(ordered[0].windows[2].remaining, Some(18.0));
+        assert_eq!(ordered[0].windows[0].remaining, None);
+
+        settings.taskbar.hidden = vec!["codex".into()];
+        let filtered = taskbar_data(&data, &settings, 200);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].short, "Go");
+    }
+
+    #[test]
+    fn taskbar_data_degrades_without_snapshot() {
+        let settings = crate::storage::Settings::default();
+        let empty = taskbar_data(&Views::default(), &settings, 200);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].short, "GPT");
+        assert!(empty[0].stale);
+        assert!(empty[0].windows.iter().all(|window| window.remaining.is_none()));
     }
 }

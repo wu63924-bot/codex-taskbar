@@ -40,10 +40,6 @@ impl Views {
             .find(|platform| platform.id == id)
             .map(|platform| &platform.view)
     }
-    pub fn primary(&self, id: &str) -> Option<&View> {
-        self.view(id)
-            .or_else(|| self.platforms.first().map(|platform| &platform.view))
-    }
 }
 
 pub struct Control {
@@ -575,6 +571,6 @@ mod tests {
         let views = views_of(&[a, b]);
         assert_eq!(views.platforms.len(), 1);
         assert_eq!(views.platforms[0].id, "a");
-        assert_eq!(views.primary("missing").unwrap().error.as_deref(), Some("x"));
+        assert_eq!(views.platforms[0].view.error.as_deref(), Some("x"));
     }
 }

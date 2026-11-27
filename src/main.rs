@@ -8,6 +8,7 @@ mod opencode;
 mod provider;
 mod startup;
 mod storage;
+mod taskbar;
 mod tray;
 mod usage;
 mod worker;

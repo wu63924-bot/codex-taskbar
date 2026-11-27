@@ -128,15 +128,25 @@ fn stroke(path: &[(f64, f64)], x: f64, y: f64) -> bool {
         (x - ax - t * dx).powi(2) + (y - ay - t * dy).powi(2) <= 0.30
     })
 }
+/// 一行字符的排版参数：字宽、左偏移、垂直起点与字形路径。
+type Row<'a> = (f64, f64, f64, Vec<&'a [(f64, f64)]>);
 fn raster(text: &str, size: usize, stale: bool) -> Vec<u32> {
-    let letters: Vec<_> = text.chars().map(glyph).collect();
-    let count = letters.len();
-    let height = (size - 4) as f64;
+    // 单行与改造前逐像素一致；多行按 `\n` 分行，垂直空间均分、每行独立居中。
+    let row_count = text.split('\n').count();
+    let height = (size - 4) as f64 / row_count as f64;
     let gap = (size as f64 / 16.0).max(1.0);
-    let width =
-        (((size - 2) as f64 - gap * (count - 1) as f64) / count as f64).min(height * 5.0 / 7.0);
-    let left = (size as f64 - (width * count as f64 + gap * (count - 1) as f64)) / 2.0;
-    let top = 2.0;
+    let mut layouts: Vec<Row> = Vec::new();
+    for (index, row) in text.split('\n').enumerate() {
+        let letters: Vec<_> = row.chars().map(glyph).collect();
+        if letters.is_empty() {
+            continue;
+        }
+        let count = letters.len();
+        let width = (((size - 2) as f64 - gap * (count - 1) as f64) / count as f64)
+            .min(height * 5.0 / 7.0);
+        let left = (size as f64 - (width * count as f64 + gap * (count - 1) as f64)) / 2.0;
+        layouts.push((width, left, 2.0 + index as f64 * height, letters));
+    }
     let mut pixels = vec![0xff292929; size * size];
     for y in 1..size - 1 {
         for x in 1..size - 1 {
@@ -145,16 +155,17 @@ fn raster(text: &str, size: usize, stale: bool) -> Vec<u32> {
                 for sx in 0..4 {
                     let px = x as f64 + (sx as f64 + 0.5) / 4.0;
                     let py = y as f64 + (sy as f64 + 0.5) / 4.0;
-                    for (index, path) in letters.iter().enumerate() {
-                        let gx = (px - left - index as f64 * (width + gap)) / width * 6.2 - 0.6;
+                    let hit = layouts.iter().any(|(width, left, top, letters)| {
                         let gy = (py - top) / height * 8.2 - 0.6;
-                        if (-0.6..5.6).contains(&gx)
-                            && (-0.6..7.6).contains(&gy)
-                            && stroke(path, gx, gy)
-                        {
-                            coverage += 1;
-                            break;
-                        }
+                        (-0.6..7.6).contains(&gy)
+                            && letters.iter().enumerate().any(|(index, path)| {
+                                let gx =
+                                    (px - left - index as f64 * (width + gap)) / width * 6.2 - 0.6;
+                                (-0.6..5.6).contains(&gx) && stroke(path, gx, gy)
+                            })
+                    });
+                    if hit {
+                        coverage += 1;
                     }
                 }
             }
@@ -244,5 +255,27 @@ mod tests {
         assert!(raster("100", 16, false).iter().all(|p| p >> 24 == 255));
         assert_ne!(raster("73", 16, false), raster("73", 16, true));
         assert_ne!(raster("--", 16, false), raster("··", 16, false));
+    }
+
+    #[test]
+    fn two_line_text_draws_in_both_halves() {
+        let size = 16;
+        let background = 0xff292929u32;
+        let lit = |pixels: &[u32], from: usize, to: usize| {
+            (from..to).any(|y| (1..size - 1).any(|x| pixels[y * size + x] != background))
+        };
+        let one = raster("98", size, false);
+        let two = raster("98\n15", size, false);
+        assert_ne!(one, two);
+        // 两行各自占一半垂直空间，上半与下半都有笔画，单行则整体居中。
+        assert!(lit(&two, 1, size / 2));
+        assert!(lit(&two, size / 2, size - 1));
+        assert_ne!(
+            one[size * size / 2..].to_vec(),
+            two[size * size / 2..].to_vec()
+        );
+        assert!(two.iter().all(|p| p >> 24 == 255));
+        // 行数继续增加不应越界。
+        assert!(raster("1\n2\n3", size, false).iter().all(|p| p >> 24 == 255));
     }
 }
