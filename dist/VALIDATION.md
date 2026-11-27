@@ -77,6 +77,14 @@
 
 因此真实额度数值、五小时/周/月读数、恢复时间与官方控制台比对仍未取得；需要重新生成或重新写入有效的 Go personal API key（建议用系统「环境变量」界面或 `[Environment]::SetEnvironmentVariable(...,'User')`，避免 `setx` 对特殊字符的转义问题）。
 
+**真实账户验收（第五轮，2026-11-27）**：定位到配置污染，但 key 本体仍未通过校验。
+
+- 本地 User 值首字符为 `<`（0x3C）、末字符为 `>`（0x3E）；去掉尖括号后内容是 `oc_sk_` + 12 位字母数字 + `_` + 32 位（其中 1 个 `-`），长度 51。即把文档里的 `Bearer <token>` 占位符尖括号一起写进了环境变量。
+- 用去掉尖括号的值请求 `GET /inference/go/v1/usage`（`Authorization: Bearer`）仍返回 **401 `AuthError`**；用原始值经系统代理、直连、`x-api-key`、以及 Windows `curl.exe`（含 `--http1.1`）请求同样是 401。
+- 结论：尖括号是可修正的配置污染，但 key 本体也未通过服务端校验。需要重新生成 personal API key，并用系统「环境变量」界面或 `[Environment]::SetEnvironmentVariable(...,'User')` 写入**不带尖括号**的值。
+- 本轮未修改用户环境变量，未落盘或输出 key。
+- 用户侧独立复核（`User` 作用域与当前进程）得到相同 SHA-256 前 8 位指纹与相同长度 53，确认程序读到的就是该 User 值，读取链路无差异。
+
 ## 2026-11-27 P3：OpenCode Go 接入与双平台状态栏
 
 以下为本机实际执行结果；测试所用可执行文件为 `target\release\codex-taskbar.exe`（P3 构建，546,816 字节），`dist\codex-taskbar.exe` 未被替换。
