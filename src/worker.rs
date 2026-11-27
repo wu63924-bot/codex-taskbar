@@ -70,6 +70,7 @@ impl Control {
 pub struct Worker {
     pub control: Arc<Control>,
     thread: Option<thread::JoinHandle<()>>,
+    done: std::sync::mpsc::Receiver<()>,
 }
 impl Worker {
     pub fn start(hwnd: usize, settings: Arc<Mutex<Settings>>) -> Result<Self, String> {
@@ -85,10 +86,15 @@ impl Worker {
             views: Mutex::new(Views::default()),
         });
         let c = control.clone();
-        let thread = thread::spawn(move || run(c, hwnd));
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread = thread::spawn(move || {
+            run(c, hwnd);
+            let _ = done.send(());
+        });
         Ok(Self {
             control,
             thread: Some(thread),
+            done: finished,
         })
     }
 }
@@ -97,6 +103,12 @@ impl Drop for Worker {
         self.control.stop.store(true, Ordering::Release);
         unsafe {
             SetEvent(self.control.event as HANDLE);
+        }
+        // 有限等待：Provider 可能正处于同步 HTTPS 调用中，不能让退出被网络超时拖延。
+        if self.done.recv_timeout(Duration::from_millis(200)).is_err() {
+            // 线程仍在运行：detach 线程并保留事件句柄不关闭，避免线程使用已释放的句柄。
+            self.thread = None;
+            return;
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
