@@ -380,6 +380,7 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 | `WM_SETTINGCHANGE` / `WM_DISPLAYCHANGE` / `WM_DPICHANGED` | 重算几何、主题与字号 |
 | 定时器 5（5000 ms） | 兜底校验几何、自动隐藏与全屏状态；签名不变则不重绘 |
 | 左键 / 右键浮层 | `PostMessage(ACTION)` → 详情消息框 / 复用托盘菜单 |
+| 悬停浮层 | `WM_MOUSEMOVE` 起 600 ms 定时器 → `PostMessage(HOVER, 1)`；`WM_MOUSELEAVE` → `PostMessage(HOVER, 0)` |
 
 隐藏条件：`SHAppBarMessage(ABM_GETSTATE)` 报告自动隐藏且 `Shell_TrayWnd` 不可见；`SHQueryUserNotificationState` 为 `QUNS_BUSY`/全屏/演示；几何识别失败；绘制失败。首次发生写 `taskbar_hidden reason=<固定分类>`，恢复后清零。
 
@@ -389,7 +390,7 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 - 「仅任务栏」模式下若浮层当前不可见（空间不足、全屏、自动隐藏），仍注册托盘图标作为操作入口；浮层重新可见后才移除图标。
 - 不新增网络请求：`taskbar_data` 只读 `Views`，与托盘共用同一份快照与缓存。
 - 主题：`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme`；读取失败按深色处理。
-- 悬停提示：命中区每次同步按客户区发 `TTM_NEWTOOLRECTW`（创建时的 1×1 会导致几乎无法触发）；`TTM_ADDTOOLW` 失败时记 `taskbar_tooltip_unavailable` 并销毁 tooltip 窗口，不保留子类化残留（本机 comctl32 v5.82 上该调用恒失败，残留会在鼠标消息下崩溃）。
+- 悬停提示：使用自绘分层窗口 `CodexTaskbar.QuotaTip`（`WS_EX_TRANSPARENT`，不拦截输入）。浮层收到 `WM_MOUSEMOVE` 用 `SetTimer` 起 600 ms 延时、`WM_MOUSELEAVE` 收起，再通过 `taskbar::HOVER`（`WM_APP+4`）请宿主渲染 `details()` 文本。系统 tooltip 路径已移除：本机 comctl32 v5.82 上 `TTM_ADDTOOLW` 恒失败，保留窗口会在鼠标消息下崩在 comctl32（`0xc0000005`）。
 
 ### 16.7 设置模型（`storage::TaskbarSettings`）
 

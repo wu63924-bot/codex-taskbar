@@ -440,7 +440,7 @@ unsafe fn taskbar_sync(hwnd: HWND, state: &mut State) {
         let now = codex::now();
         let data = taskbar_data(&state.views, &state.settings, now);
         if let Some(taskbar) = &mut state.taskbar {
-            taskbar.sync(&data, &state.settings.taskbar, now as i64);
+            taskbar.sync(&data, &state.settings.taskbar);
         }
     }
 }
@@ -1143,6 +1143,23 @@ unsafe extern "system" fn procedure(
                 state.icon = None;
                 taskbar_sync(hwnd, state);
                 let _ = update(hwnd, state);
+                0
+            }
+            crate::taskbar::HOVER => {
+                let now = codex::now();
+                if wparam == 1 {
+                    let data = taskbar_data(&state.views, &state.settings, now);
+                    let text = if data.is_empty() {
+                        String::new()
+                    } else {
+                        crate::taskbar::details(&data, &state.settings.taskbar, now as i64)
+                    };
+                    if let Some(taskbar) = state.taskbar.as_mut() {
+                        taskbar.show_tip(&text, &state.settings.taskbar);
+                    }
+                } else if let Some(taskbar) = state.taskbar.as_mut() {
+                    taskbar.hide_tip();
+                }
                 0
             }
             crate::taskbar::ACTION => {

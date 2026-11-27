@@ -19,11 +19,23 @@ use windows_sys::Win32::{
         LibraryLoader::GetModuleHandleW,
         Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
     },
-    UI::{Controls::*, HiDpi::*, Shell::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::*,
+        HiDpi::*,
+        Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+        Shell::*,
+        WindowsAndMessaging::*,
+    },
 };
 
 /// 浮层向宿主窗口投递的消息；`wparam` 为 [`action`] 解析出的动作。
 pub const ACTION: u32 = WM_APP + 3;
+/// 宿主消息：`wparam` 为 1 请求显示悬停提示，为 0 请求关闭。
+pub const HOVER: u32 = WM_APP + 4;
+/// 悬停提示窗口类名、定时器标识与触发延时（毫秒）。
+const TIP_CLASS: &str = "CodexTaskbar.QuotaTip";
+const TIP_TIMER: usize = 1;
+const TIP_DELAY_MS: u32 = 600;
 /// 浮层窗口类名，同时供探测脚本识别。
 pub const CLASS: &str = "CodexTaskbar.QuotaOverlay";
 /// 内容区左右留白与上下留白（逻辑像素）。
@@ -615,6 +627,164 @@ unsafe fn paint(
         }
     }
 }
+
+/// 绘制自绘悬停提示：多行同色文本，优先贴在浮层上方，空间不足时移到下方。
+unsafe fn paint_tip(
+    hwnd: HWND,
+    text: &str,
+    settings: &TaskbarSettings,
+    anchor: RECT,
+) -> Result<(), &'static str> {
+    unsafe {
+        let lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+        if lines.is_empty() {
+            return Err("rect");
+        }
+        let hdc = CreateCompatibleDC(null_mut());
+        if hdc.is_null() {
+            return Err("dc");
+        }
+        let hdc = MemDc(hdc);
+        let font = CreateFontW(
+            -font_px(settings),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            ANTIALIASED_QUALITY as u32,
+            0,
+            wide("Microsoft YaHei UI").as_ptr(),
+        );
+        if font.is_null() {
+            return Err("font");
+        }
+        let font = Font {
+            handle: font,
+            previous: SelectObject(hdc.0, font),
+            hdc: hdc.0,
+        };
+        SetBkMode(hdc.0, TRANSPARENT as i32);
+        SetTextColor(hdc.0, 0x00ff_ffff);
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let mut content = 0;
+        let mut line_height = 0;
+        for line in &lines {
+            let probe_text = wide(line);
+            let mut probe = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            DrawTextW(
+                hdc.0,
+                probe_text.as_ptr(),
+                probe_text.len() as i32 - 1,
+                &mut probe,
+                DT_SINGLELINE | DT_CALCRECT,
+            );
+            content = content.max(probe.right - probe.left);
+            line_height = line_height.max(probe.bottom - probe.top);
+        }
+        let line_height = line_height.max(1);
+        let pad_x = scale(8, dpi);
+        let pad_y = scale(4, dpi);
+        let width = content + 2 * pad_x;
+        let height = line_height * lines.len() as i32 + 2 * pad_y;
+        if width <= 0 || height <= 0 {
+            return Err("rect");
+        }
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits: *mut std::ffi::c_void = null_mut();
+        let bitmap = CreateDIBSection(hdc.0, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            return Err("dib");
+        }
+        let dib = Dib {
+            handle: bitmap,
+            previous: SelectObject(hdc.0, bitmap),
+            hdc: hdc.0,
+        };
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
+        for pixel in pixels.iter_mut() {
+            *pixel = 0;
+        }
+        for (index, line) in lines.iter().enumerate() {
+            let line_text = wide(line);
+            TextOutW(
+                hdc.0,
+                pad_x,
+                pad_y + index as i32 * line_height,
+                line_text.as_ptr(),
+                line_text.len() as i32 - 1,
+            );
+        }
+        let light = system_light_theme();
+        let palette = palette(light, settings);
+        let alpha = settings.alpha().max(190);
+        let background = premultiply(palette.background, alpha);
+        let color = premultiply(palette.label, 255);
+        for pixel in pixels.iter_mut() {
+            let coverage = (*pixel >> 16) & 0xff;
+            *pixel = if coverage == 0 {
+                background
+            } else {
+                blend(color, background, coverage)
+            };
+        }
+        let gap = scale(4, dpi);
+        let y = if anchor.top - height - gap >= 0 {
+            anchor.top - height - gap
+        } else {
+            anchor.bottom + gap
+        };
+        let destination = POINT {
+            x: anchor.left,
+            y,
+        };
+        let size = SIZE {
+            cx: width,
+            cy: height,
+        };
+        let source = POINT { x: 0, y: 0 };
+        let function = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let drawn = UpdateLayeredWindow(
+            hwnd,
+            null_mut(),
+            &destination,
+            &size,
+            hdc.0,
+            &source,
+            0,
+            &function,
+            ULW_ALPHA,
+        ) != 0;
+        // 与浮层一致：DIB 与字体必须在提交之后释放。
+        drop(font);
+        drop(dib);
+        if drawn {
+            Ok(())
+        } else {
+            Err("ulw")
+        }
+    }
+}
 /// `COLORREF` 按给定不透明度预乘，返回 `0xAARRGGBB` 的 BGRA 像素值。
 fn premultiply(color: COLORREF, alpha: u8) -> u32 {
     let alpha = u32::from(alpha);
@@ -653,6 +823,32 @@ unsafe extern "system" fn procedure(
                 }
                 0
             }
+            WM_MOUSEMOVE => {
+                // 每次移动重新计时；停止移动满 TIP_DELAY_MS 后才请求宿主渲染提示。
+                let mut track: TRACKMOUSEEVENT = zeroed();
+                track.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                track.dwFlags = TME_LEAVE;
+                track.hwndTrack = hwnd;
+                TrackMouseEvent(&mut track);
+                SetTimer(hwnd, TIP_TIMER, TIP_DELAY_MS, None);
+                0
+            }
+            WM_MOUSELEAVE => {
+                KillTimer(hwnd, TIP_TIMER);
+                let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+                if !owner.is_null() {
+                    PostMessageW(owner, HOVER, 0, 0);
+                }
+                0
+            }
+            WM_TIMER if wparam == TIP_TIMER => {
+                KillTimer(hwnd, TIP_TIMER);
+                let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+                if !owner.is_null() {
+                    PostMessageW(owner, HOVER, 1, 0);
+                }
+                0
+            }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
     }
@@ -661,7 +857,8 @@ unsafe extern "system" fn procedure(
 /// 任务栏浮层句柄；由宿主在 UI 线程持有，随宿主窗口销毁。
 pub struct Taskbar {
     hwnd: HWND,
-    tooltip: HWND,
+    /// 自绘悬停提示窗口。
+    tip: HWND,
     signature: u64,
     visible: bool,
     /// 连续隐藏次数：只在状态首次变化时记录日志，避免刷屏。
@@ -698,45 +895,34 @@ impl Taskbar {
                 return None;
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, owner as isize);
-            let mut tooltip = CreateWindowExW(
-                WS_EX_TOPMOST,
-                TOOLTIPS_CLASSW,
+            // 悬停提示使用独立分层窗口：系统 tooltip 在本机 comctl32 v5 下不可用。
+            let tip_class = wide(TIP_CLASS);
+            let mut tip_window_class: WNDCLASSW = zeroed();
+            tip_window_class.lpfnWndProc = Some(DefWindowProcW);
+            tip_window_class.hInstance = instance;
+            tip_window_class.lpszClassName = tip_class.as_ptr();
+            RegisterClassW(&tip_window_class);
+            let tip = CreateWindowExW(
+                WS_EX_TOOLWINDOW
+                    | WS_EX_LAYERED
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOPMOST
+                    | WS_EX_TRANSPARENT,
+                tip_class.as_ptr(),
                 null(),
-                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                WS_POPUP,
                 0,
                 0,
-                0,
-                0,
-                hwnd,
+                1,
+                1,
+                null_mut(),
                 null_mut(),
                 instance,
                 null(),
             );
-            if !tooltip.is_null() {
-                let mut tool: TTTOOLINFOW = zeroed();
-                tool.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
-                tool.uFlags = TTF_SUBCLASS | TTF_TRANSPARENT;
-                tool.hwnd = hwnd;
-                tool.uId = 1;
-                tool.rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 1,
-                    bottom: 1,
-                };
-                let added = SendMessageW(tooltip, TTM_ADDTOOLW, 0, &mut tool as *mut _ as isize);
-                if added == 0 {
-                    // 系统 tooltip 注册失败时直接弃用：保留窗口可能留下子类化残留，鼠标消息会崩溃。
-                    crate::storage::log("taskbar_tooltip_unavailable");
-                    DestroyWindow(tooltip);
-                    tooltip = null_mut();
-                } else {
-                    SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, 320);
-                }
-            }
             Some(Self {
                 hwnd,
-                tooltip,
+                tip,
                 signature: 0,
                 visible: false,
                 hidden_streak: 0,
@@ -745,7 +931,7 @@ impl Taskbar {
     }
 
     /// 依据当前额度与设置刷新浮层。任何失败都退化为隐藏。
-    pub fn sync(&mut self, data: &[PlatformData], settings: &TaskbarSettings, now: i64) {
+    pub fn sync(&mut self, data: &[PlatformData], settings: &TaskbarSettings) {
         if data.is_empty() {
             self.hide_with("nodata");
             return;
@@ -794,7 +980,6 @@ impl Taskbar {
                 (palette.label, palette.good, palette.warn).hash(&mut hasher);
                 let signature = hasher.finish();
                 if signature == self.signature && self.visible {
-                    self.update_tooltip(data, settings, now);
                     return;
                 }
                 // 先调整窗口位置与尺寸，再提交整帧，避免分层窗口尺寸不一致。
@@ -824,37 +1009,31 @@ impl Taskbar {
                 width = (rect.right - rect.left).max(width) + scale(2, dpi);
                 self.signature = 0;
             }
-            self.update_tooltip(data, settings, now);
         }
     }
 
-    unsafe fn update_tooltip(&self, data: &[PlatformData], settings: &TaskbarSettings, now: i64) {
+
+    /// 显示自绘悬停提示；浮层不可见时不显示。
+    pub fn show_tip(&mut self, text: &str, settings: &TaskbarSettings) {
         unsafe {
-            if self.tooltip.is_null() {
+            if self.tip.is_null() || !self.visible || text.is_empty() {
                 return;
             }
-            let text = wide(&details(data, settings, now));
-            let mut tool: TTTOOLINFOW = zeroed();
-            tool.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
-            tool.hwnd = self.hwnd;
-            tool.uId = 1;
-            tool.lpszText = text.as_ptr() as *mut u16;
-            SendMessageW(
-                self.tooltip,
-                TTM_UPDATETIPTEXTW,
-                0,
-                &mut tool as *mut _ as isize,
-            );
-            // 命中区必须覆盖整个客户区：创建时只有 1×1，不扩展则几乎无法触发悬停提示。
-            let mut client: RECT = zeroed();
-            if GetClientRect(self.hwnd, &mut client) != 0 {
-                tool.rect = client;
-                SendMessageW(
-                    self.tooltip,
-                    TTM_NEWTOOLRECTW,
-                    1,
-                    &mut tool as *mut _ as isize,
-                );
+            let mut anchor: RECT = zeroed();
+            if GetWindowRect(self.hwnd, &mut anchor) == 0 {
+                return;
+            }
+            if paint_tip(self.tip, text, settings, anchor).is_ok() {
+                ShowWindow(self.tip, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
+    /// 关闭自绘悬停提示。
+    pub fn hide_tip(&mut self) {
+        unsafe {
+            if !self.tip.is_null() && IsWindowVisible(self.tip) != 0 {
+                ShowWindow(self.tip, SW_HIDE);
             }
         }
     }
@@ -880,15 +1059,17 @@ impl Taskbar {
             }
             self.visible = false;
         }
+        // 浮层隐藏时一并收起悬停提示，避免提示残留在桌面上。
+        self.hide_tip();
         self.signature = 0;
     }
 
     /// 由宿主在退出时调用。
     pub fn destroy(&mut self) {
         unsafe {
-            if !self.tooltip.is_null() {
-                DestroyWindow(self.tooltip);
-                self.tooltip = null_mut();
+            if !self.tip.is_null() {
+                DestroyWindow(self.tip);
+                self.tip = null_mut();
             }
             if !self.hwnd.is_null() {
                 DestroyWindow(self.hwnd);
