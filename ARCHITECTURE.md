@@ -371,24 +371,25 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 - DIB 与字体必须在 `UpdateLayeredWindow` **之后**释放：提前解选会让提交读到空位图，`GetLastError()` 返回 31。
 - `ANTIALIASED_QUALITY` 保证灰度抗锯齿（ClearType 会写入亚像素分量，破坏单通道覆盖率）。
 - 变更签名（文本 + 矩形 + alpha + 调色板哈希）相同且已可见时跳过重绘，但**最多跳过 `REPAINT_AFTER`（5 秒）**：超时后强制重绘并重新 `SetWindowPos(HWND_TOPMOST)`，用于从 DWM 丢弃表面或 Z 序被动变化中恢复。
+- 首轮按字符类型估算宽度，`paint()` 返回实测文本宽度与行高后按 `content + 2×PAD_X`（夹取到空白带宽）与 `line + 2×PAD_Y` 校正并重绘一次，避免字数多的帧被裁切。
 
 ### 16.5 事件与兜底
 
 | 触发 | 处理 |
 |---|---|
 | worker 发布 `UPDATE` | `taskbar_sync()` |
-| `TaskbarCreated`（Explorer 重启） | 重建托盘图标并 `taskbar_sync()` |
+| `TaskbarCreated`（Explorer 重启） | `taskbar_sync()`；owned window 会随 owner 销毁，由 `Taskbar::alive()` 检出并重建 |
 | `WM_SETTINGCHANGE` / `WM_DISPLAYCHANGE` / `WM_DPICHANGED` | 重算几何、主题与字号 |
-| 定时器 5（5000 ms） | 兜底校验几何、自动隐藏与全屏状态；签名不变则不重绘 |
-| 左键 / 右键浮层 | `PostMessage(ACTION)`：左键 `refresh_now(source=taskbar)` 立即刷新，右键复用托盘菜单 |
+| 定时器 5（5000 ms） | 兜底校验几何、自动隐藏与全屏状态；签名不变且距上次重绘不足 5 秒才跳过 |
+| 左键 / 右键浮层 | `PostMessage(ACTION)`：左键 `refresh_now(source=taskbar)` 立即刷新，右键打开设置菜单 |
 | 悬停浮层 | `WM_MOUSEMOVE` 起 600 ms 定时器 → `PostMessage(HOVER, 1)`；`WM_MOUSELEAVE` → `PostMessage(HOVER, 0)` |
 
 隐藏条件：`SHAppBarMessage(ABM_GETSTATE)` 报告自动隐藏且 `Shell_TrayWnd` 不可见；`SHQueryUserNotificationState` 为 `QUNS_RUNNING_D3D_FULL_SCREEN` 或 `QUNS_PRESENTATION_MODE`（不含 `QUNS_BUSY`——该值覆盖开始菜单、任务视图、任务栏弹出层等普通交互，会误判为应隐藏）；几何识别失败；放置失败（`reason=place`）；绘制失败。抑制与几何识别失败各自连续两轮（约 10 秒）才隐藏，避免展开系统托盘面板等短暂状态造成闪烁。首次发生写 `taskbar_hidden reason=<固定分类>`，恢复后清零。手动刷新（浮层左键或菜单「立即刷新」）写 `refresh_requested source=taskbar|menu`。
 
 ### 16.6 回退与安全
 
-- 浮层创建失败：日志 `taskbar_attach_failed fallback=tray`，把设置写回 `tray`。
-- 托盘图标按模式注册：`update()` 以 `settings.taskbar.shows_tray()` 决定是否 `Shell_NotifyIconW(NIM_ADD)`；「仅任务栏」模式完全不注册图标（避免出现用户不想要的托盘项），只有显式退出才移除。`mode` 保留三档 `tray`/`taskbar`/`both`，其余值回退 `tray`。
+- 浮层创建失败：日志 `taskbar_attach_failed fallback=tray`，注册托盘图标兜底并保持重试；浮层恢复后自动移除兜底图标。
+- 托盘图标默认不注册：`update()` 只在 `state.tray_fallback` 为真（`Taskbar::attach` 失败）时才 `Shell_NotifyIconW(NIM_ADD)`，浮层恢复后立即 `NIM_DELETE`。`mode` 字段仅为兼容旧配置保留，不再影响行为。
 - 不新增网络请求：`taskbar_data` 只读 `Views`，与托盘共用同一份快照与缓存。
 - 主题：`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme`；读取失败按深色处理。
 - 悬停提示：使用自绘分层窗口 `CodexTaskbar.QuotaTip`（`WS_EX_TRANSPARENT`，不拦截输入）。浮层收到 `WM_MOUSEMOVE` 用 `SetTimer` 起 600 ms 延时、`WM_MOUSELEAVE` 收起，再通过 `taskbar::HOVER`（`WM_APP+4`）请宿主渲染 `details()` 文本。系统 tooltip 路径已移除：本机 comctl32 v5.82 上 `TTM_ADDTOOLW` 恒失败，保留窗口会在鼠标消息下崩在 comctl32（`0xc0000005`）。
@@ -397,7 +398,7 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 
 | 字段 | 默认 | 取值与合法化 |
 |---|---|---|
-| `mode` | `tray` | `tray`/`taskbar`/`both`，其余回退 `tray` |
+| `mode` | `tray` | 仅保留字段兼容，不再参与行为判断 |
 | `anchor` | `center` | `left`/`center`/`right`，其余回退 `center` |
 | `offset_px` | `0` | 逻辑像素，可为负，最终夹取到空白带 |
 | `font_size` | `12` | 档位 10/12/14/16，其余回退 12 |
@@ -406,7 +407,7 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 | `background_alpha` | `96` | 0–200，上限 200 避免完全遮住任务栏 |
 | `gap_px` | `12` | 平台间距（逻辑像素） |
 | `compact` | `false` | 只显示数值 |
-| `countdown` | `true` | 悬停/详情用倒计时代替恢复时刻 |
+| `countdown` | `false` | 已移除：字段仅保留以读取旧配置，始终按具体时刻显示 |
 | `order` | 空 | 平台顺序；空表示按启用顺序 |
 | `hidden` | 空 | 不在浮层显示的平台 |
 

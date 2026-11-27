@@ -165,7 +165,7 @@ fn cells(data: &[PlatformData], settings: &TaskbarSettings) -> Vec<Cell> {
     cells
 }
 /// 详情文本：各周期剩余与恢复时间，以及最后更新时间。
-pub fn details(data: &[PlatformData], settings: &TaskbarSettings, now: i64) -> String {
+pub fn details(data: &[PlatformData]) -> String {
     let mut lines = Vec::new();
     for (index, platform) in data.iter().enumerate() {
         if index > 0 {
@@ -185,11 +185,7 @@ pub fn details(data: &[PlatformData], settings: &TaskbarSettings, now: i64) -> S
             let remaining = if platform.stale { None } else { window.remaining };
             let mut line = format!("{} 剩余 {}", window.label, value_text(remaining));
             if let Some(value) = remaining {
-                if settings.countdown {
-                    if let Some(seconds) = window.resets_at.filter(|at| *at > now) {
-                        line.push_str(&format!(" · {}", countdown(seconds - now)));
-                    }
-                } else if let Some(at) = window.resets_at {
+                if let Some(at) = window.resets_at {
                     line.push_str(&format!(" · 恢复 {}", crate::tray::local_time(Some(at), true)));
                 }
                 if value < 20.0 {
@@ -202,17 +198,6 @@ pub fn details(data: &[PlatformData], settings: &TaskbarSettings, now: i64) -> S
         }
     }
     lines.join("\n")
-}
-
-fn countdown(seconds: i64) -> String {
-    let seconds = seconds.clamp(0, 60 * 60 * 24 * 14);
-    let hours = seconds / 3600;
-    let minutes = (seconds % 3600) / 60;
-    if hours > 0 {
-        format!("{hours}小时{minutes}分后恢复")
-    } else {
-        format!("{minutes}分后恢复")
-    }
 }
 
 /// 任务栏几何：外框、可用空白带（物理像素）与 DPI。
@@ -466,7 +451,7 @@ unsafe fn paint(
     rect: &RECT,
     palette: Palette,
     alpha: u8,
-) -> Result<(), &'static str> {
+) -> Result<(i32, i32), &'static str> {
     unsafe {
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
@@ -625,7 +610,7 @@ unsafe fn paint(
         drop(font);
         drop(dib);
         if drawn {
-            Ok(())
+            Ok((total, line_height))
         } else {
             crate::storage::log(&format!("paint_ulw_failed error={}", GetLastError()));
             Err("ulw")
@@ -987,10 +972,10 @@ impl Taskbar {
             let alpha = settings.alpha();
             let dpi = geometry.dpi;
             let font = font_px(settings);
-            let height = scale(font * 3 / 2 + 4, dpi)
+            let mut height = scale(font * 3 / 2 + 4, dpi)
                 .min(geometry.taskbar.bottom - geometry.taskbar.top)
                 .max(scale(font, dpi));
-            // 按字符类型估算内容宽度；实测更宽时由居中绘制自然裁切，不再整帧丢弃。
+            // 按字符类型估算内容宽度；下一轮改用 paint 实测宽度校正，避免裁切。
             let estimate: i32 = cells
                 .iter()
                 .map(|cell| {
@@ -1031,10 +1016,14 @@ impl Taskbar {
                     rect.bottom - rect.top,
                     SWP_NOACTIVATE,
                 );
-                if let Err(reason) = paint(self.hwnd, &cells, settings, &rect, palette, alpha) {
-                    self.hide_with(&format!("paint:{reason}"));
-                    return;
-                }
+                let (content, line) =
+                    match paint(self.hwnd, &cells, settings, &rect, palette, alpha) {
+                        Ok(measured) => measured,
+                        Err(reason) => {
+                            self.hide_with(&format!("paint:{reason}"));
+                            return;
+                        }
+                    };
                 self.hidden_streak = 0;
                 self.signature = signature;
                 self.painted_at = Some(Instant::now());
@@ -1042,11 +1031,17 @@ impl Taskbar {
                     ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                     self.visible = true;
                 }
-                if rect.right - rect.left == width {
+                // 用实测文本宽度与行高校正估算值，避免字数多的帧被裁掉。
+                let band = geometry.band.1 - geometry.band.0;
+                let target = (content + 2 * scale(PAD_X, dpi)).clamp(scale(MIN_WIDTH, dpi), band);
+                let needed = (line + 2 * scale(PAD_Y, dpi))
+                    .min(geometry.taskbar.bottom - geometry.taskbar.top)
+                    .max(scale(font, dpi));
+                if target <= width && needed <= height && rect.right - rect.left == width {
                     break;
                 }
-                // 实测宽度与估算不一致：按实际内容扩张后重绘一次。
-                width = (rect.right - rect.left).max(width) + scale(2, dpi);
+                width = width.max(target);
+                height = height.max(needed);
                 self.signature = 0;
             }
         }
@@ -1332,25 +1327,12 @@ mod tests {
     }
 
     #[test]
-    fn details_show_countdown_or_reset_time() {
+    fn details_show_reset_time_and_no_countdown() {
         let data = [platform(false, &[("5h", Some(40.0))])];
-        let text = details(&data, &TaskbarSettings::default(), 1_699_999_000);
+        let text = details(&data);
         assert!(text.contains("最后更新"));
         assert!(text.contains("40%"));
-        let with_countdown = TaskbarSettings {
-            countdown: true,
-            ..Default::default()
-        };
-        let text = details(&data, &with_countdown, 1_699_999_000);
-        assert!(text.contains("后恢复"));
+        assert!(!text.contains("后恢复"));
         assert!(!text.contains("原因未知"));
-    }
-
-    #[test]
-    fn countdown_formatting_is_bounded() {
-        assert_eq!(countdown(0), "0分后恢复");
-        assert_eq!(countdown(59), "0分后恢复");
-        assert_eq!(countdown(3600), "1小时0分后恢复");
-        assert_eq!(countdown(86_400 * 365), "336小时0分后恢复");
     }
 }

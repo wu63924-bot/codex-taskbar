@@ -39,9 +39,6 @@ const WINDOW_OPENCODE_END: usize = WINDOW_OPENCODE + 9;
 /// 通知区域提示文本上限（UTF-16 码元）。
 const TIP_LIMIT: usize = 127;
 /// 任务栏浮层的菜单标识。
-const TASKBAR_MODE_TRAY: usize = 140;
-const TASKBAR_MODE_ONLY: usize = 141;
-const TASKBAR_MODE_BOTH: usize = 142;
 const TASKBAR_LEFT: usize = 145;
 const TASKBAR_CENTER: usize = 146;
 const TASKBAR_RIGHT: usize = 147;
@@ -57,7 +54,6 @@ const TASKBAR_ALPHA_0: usize = 160;
 const TASKBAR_ALPHA_40: usize = 161;
 const TASKBAR_ALPHA_70: usize = 162;
 const TASKBAR_ALPHA_100: usize = 163;
-const TASKBAR_COUNTDOWN: usize = 165;
 const TASKBAR_PLATFORM_BASE: usize = 170;
 const TASKBAR_ORDER_BASE: usize = 180;
 const TASKBAR_PLATFORM_END: usize = TASKBAR_PLATFORM_BASE + 3;
@@ -421,14 +417,10 @@ fn taskbar_data(views: &Views, settings: &crate::storage::Settings, now: u64) ->
     }
     data
 }
-/// 创建（必要时）并刷新任务栏浮层；创建失败时回退托盘模式，避免没有任何入口。
-unsafe fn taskbar_sync(hwnd: HWND, state: &mut State) {
-    unsafe {
-        if !state.settings.taskbar.shows_taskbar() {
-            state.taskbar = None;
-            return;
-        }
-        // owner 是任务栏：Explorer 重启会连带销毁 owned window，这里检测并重建。
+/// 创建（必要时）并刷新任务栏浮层；创建失败时用托盘图标兜底，避免没有任何入口。
+fn taskbar_sync(hwnd: HWND, state: &mut State) {
+        // 浮层始终启用：托盘图标只在浮层创建失败时作为兜底入口出现。
+        // owner 是任务栏，Explorer 重启会连带销毁 owned window，这里检测并重建。
         if let Some(taskbar) = &state.taskbar
             && !taskbar.alive()
         {
@@ -437,21 +429,26 @@ unsafe fn taskbar_sync(hwnd: HWND, state: &mut State) {
         if state.taskbar.is_none() {
             state.taskbar = Taskbar::attach(hwnd);
             if state.taskbar.is_none() {
-                crate::storage::log("taskbar_attach_failed fallback=tray");
-                let mut next = state.settings.clone();
-                next.taskbar.mode = "tray".into();
-                save_settings(hwnd, state, next);
+                if !state.tray_fallback {
+                    crate::storage::log("taskbar_attach_failed fallback=tray");
+                    state.tray_fallback = true;
+                    let _ = update(hwnd, state);
+                }
                 return;
             }
+        }
+        if state.tray_fallback {
+            // 浮层恢复正常：移除兜底图标。
+            state.tray_fallback = false;
+            let _ = update(hwnd, state);
         }
         let now = codex::now();
         let data = taskbar_data(&state.views, &state.settings, now);
         if let Some(taskbar) = &mut state.taskbar {
             taskbar.sync(&data, &state.settings.taskbar);
         }
-    }
 }
-/// 任务栏设置变更：保存后重建/刷新浮层，并按新模式同步托盘图标。
+/// 任务栏设置变更：保存后重建或刷新浮层。
 unsafe fn apply_taskbar(hwnd: HWND, state: &mut State, next: crate::storage::Settings) {
     unsafe {
         if save_settings(hwnd, state, next) {
@@ -475,7 +472,7 @@ unsafe fn taskbar_details(hwnd: HWND, state: &State) {
         let text = if data.is_empty() {
             "暂无可显示的额度数据".to_string()
         } else {
-            crate::taskbar::details(&data, &state.settings.taskbar, now as i64)
+            crate::taskbar::details(&data)
         };
         MessageBoxW(
             hwnd,
@@ -497,6 +494,8 @@ struct State {
     notice_period: Option<i64>,
     notice_mask: u8,
     taskbar: Option<Taskbar>,
+    /// 浮层创建失败时是否已降级为托盘图标（仅作为兜底入口，不作为常规模式）。
+    tray_fallback: bool,
 }
 fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut d: NOTIFYICONDATAW = unsafe { zeroed() };
@@ -507,7 +506,8 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 fn update(hwnd: HWND, state: &mut State) -> Result<(), String> {
     // 「仅任务栏」模式不注册托盘图标；其余模式常驻。浮层短时被抑制或布局变化不会导致图标闪现。
-    let tray_needed = state.settings.taskbar.shows_tray();
+    // 常规不注册托盘图标；只有浮层创建失败时才用图标兜底，保证仍有入口可操作。
+    let tray_needed = state.tray_fallback;
     if !tray_needed {
         if state.registered {
             unsafe {
@@ -784,20 +784,6 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
             }
             append(m, w as usize, "图标显示窗口", MF_POPUP);
             let t = CreatePopupMenu();
-            let mode = state.settings.taskbar.mode();
-            for (id, text, value) in [
-                (TASKBAR_MODE_TRAY, "仅系统托盘", "tray"),
-                (TASKBAR_MODE_ONLY, "仅任务栏", "taskbar"),
-                (TASKBAR_MODE_BOTH, "两者同时", "both"),
-            ] {
-                append(
-                    t,
-                    id,
-                    text,
-                    MF_STRING | if mode == value { MF_CHECKED } else { 0 },
-                );
-            }
-            append(t, 0, "", MF_SEPARATOR);
             let a = CreatePopupMenu();
             let anchor = state.settings.taskbar.anchor();
             for (id, text, value) in [
@@ -880,17 +866,6 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
                 );
             }
             append(t, shade as usize, "背景透明度", MF_POPUP);
-            append(
-                t,
-                TASKBAR_COUNTDOWN,
-                "恢复倒计时",
-                MF_STRING
-                    | if state.settings.taskbar.countdown {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
-            );
             let v = CreatePopupMenu();
             for (index, platform) in state.views.platforms.iter().enumerate() {
                 let shown = state.settings.taskbar.shows(platform.id);
@@ -1003,16 +978,6 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
                     }
                 }
             }
-            TASKBAR_MODE_TRAY | TASKBAR_MODE_ONLY | TASKBAR_MODE_BOTH => {
-                let mut next = state.settings.clone();
-                next.taskbar.mode = match selected {
-                    TASKBAR_MODE_ONLY => "taskbar",
-                    TASKBAR_MODE_BOTH => "both",
-                    _ => "tray",
-                }
-                .into();
-                apply_taskbar(hwnd, state, next);
-            }
             TASKBAR_LEFT | TASKBAR_CENTER | TASKBAR_RIGHT => {
                 let mut next = state.settings.clone();
                 next.taskbar.anchor = match selected {
@@ -1048,13 +1013,12 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
                 };
                 apply_taskbar(hwnd, state, next);
             }
-            TASKBAR_COMPACT | TASKBAR_COLORS | TASKBAR_COUNTDOWN => {
+            TASKBAR_COMPACT | TASKBAR_COLORS => {
                 let mut next = state.settings.clone();
                 match selected {
                     TASKBAR_COMPACT => next.taskbar.compact = !next.taskbar.compact,
-                    TASKBAR_COLORS => next.taskbar.colors = !next.taskbar.colors,
-                    _ => next.taskbar.countdown = !next.taskbar.countdown,
-                }
+                    _ => next.taskbar.colors = !next.taskbar.colors,
+                };
                 apply_taskbar(hwnd, state, next);
             }
             TASKBAR_PLATFORM_BASE..=TASKBAR_PLATFORM_END => {
@@ -1161,7 +1125,7 @@ unsafe extern "system" fn procedure(
                     let text = if data.is_empty() {
                         String::new()
                     } else {
-                        crate::taskbar::details(&data, &state.settings.taskbar, now as i64)
+                        crate::taskbar::details(&data)
                     };
                     if let Some(taskbar) = state.taskbar.as_mut() {
                         taskbar.show_tip(&text, &state.settings.taskbar);
@@ -1270,6 +1234,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
             notice_period: None,
             notice_mask: 0,
             taskbar: None,
+            tray_fallback: false,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state) as *mut State as isize);
         if let Err(e) = update(hwnd, &mut state) {

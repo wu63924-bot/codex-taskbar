@@ -57,27 +57,14 @@ impl Default for TaskbarSettings {
             background_alpha: 96,
             gap_px: 12,
             compact: false,
-            countdown: true,
+            // 恢复倒计时功能已移除：字段仅保留以读取旧配置，行为固定为显示具体恢复时刻。
+            countdown: false,
             order: Vec::new(),
             hidden: Vec::new(),
         }
     }
 }
 impl TaskbarSettings {
-    /// 合法化的显示模式；非法值回退到 `tray`。
-    pub fn mode(&self) -> &str {
-        match self.mode.as_str() {
-            "taskbar" => "taskbar",
-            "both" => "both",
-            _ => "tray",
-        }
-    }
-    pub fn shows_taskbar(&self) -> bool {
-        matches!(self.mode(), "taskbar" | "both")
-    }
-    pub fn shows_tray(&self) -> bool {
-        !matches!(self.mode(), "taskbar")
-    }
     /// 合法化的锚点。
     pub fn anchor(&self) -> &str {
         match self.anchor.as_str() {
@@ -196,22 +183,18 @@ mod tests {
     #[test]
     fn taskbar_settings_normalize_and_stay_compatible() {
         let defaults = TaskbarSettings::default();
-        assert_eq!(defaults.mode(), "tray");
-        assert!(!defaults.shows_taskbar());
-        assert!(defaults.shows_tray());
-
-        let mut settings = TaskbarSettings {
-            mode: "unknown".into(),
+        assert_eq!(defaults.mode, "tray");
+        // 托盘图标模式已移除：mode 只保留字段兼容，不再影响是否显示浮层。
+        let legacy_mode = TaskbarSettings {
+            mode: "both".into(),
             ..Default::default()
         };
-        assert_eq!(settings.mode(), "tray");
-        settings.mode = "both".into();
-        assert!(settings.shows_taskbar());
-        settings.mode = "taskbar".into();
-        assert_eq!(settings.mode(), "taskbar");
-        assert!(settings.shows_taskbar());
-        assert!(!settings.shows_tray());
-        settings.anchor = "top".into();
+        assert_eq!(legacy_mode.mode, "both");
+
+        let mut settings = TaskbarSettings {
+            anchor: "top".into(),
+            ..Default::default()
+        };
         assert_eq!(settings.anchor(), "center");
         settings.font_size = 0;
         assert_eq!(settings.font_size(), 12);
@@ -233,7 +216,7 @@ mod tests {
 
         // 旧 settings.json 缺少 taskbar 键时必须回退到托盘模式。
         let legacy: Settings = serde_json::from_str(r#"{"notifications":true}"#).unwrap();
-        assert_eq!(legacy.taskbar.mode(), "tray");
+        assert_eq!(legacy.taskbar.mode, "tray");
         assert!(legacy.notifications);
     }
 }
