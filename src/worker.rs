@@ -161,6 +161,16 @@ fn should_fetch(slot: &Slot, now: Instant) -> bool {
     slot.active && now >= slot.deadline
 }
 
+/// 同步启用状态：刚启用时立即查询并清零失败计数，禁用时停止调度。
+fn apply_activation(slot: &mut Slot, settings: &Settings, now: Instant) {
+    let active = slot.is_active(settings);
+    if active && !slot.active {
+        slot.deadline = now;
+        slot.failures = 0;
+    }
+    slot.active = active;
+}
+
 /// 下一轮唤醒时刻取所有启用平台中最早的截止时间；无启用平台时返回 None。
 fn next_deadline(slots: &[Slot]) -> Option<Instant> {
     slots
@@ -247,13 +257,7 @@ fn run(c: Arc<Control>, hwnd: usize) {
         let settings = c.settings.lock().unwrap().clone();
         let now = Instant::now();
         for slot in slots.iter_mut() {
-            let active = slot.is_active(&settings);
-            if active && !slot.active {
-                // 刚启用：立即查询，清零失败计数。
-                slot.deadline = now;
-                slot.failures = 0;
-            }
-            slot.active = active;
+            apply_activation(slot, &settings, now);
             if !should_fetch(slot, now) {
                 continue;
             }
@@ -483,7 +487,6 @@ mod tests {
     #[test]
     fn two_platform_failure_isolation() {
         let start = Instant::now();
-        let calls_a = Rc::new(RefCell::new(0));
         let calls_b = Rc::new(RefCell::new(0));
         let mut a = failing_slot(start);
         a.id = "a";
@@ -507,10 +510,10 @@ mod tests {
         // 到点后才轮到 B，期间 A 的退避已经拉长。
         assert!(should_fetch(&b, start + Duration::from_secs(60)));
         assert_eq!(a.deadline, now);
-        // 启用态变化不改变另一个平台的进度。
-        let settings = Settings::default();
-        assert!(b.is_active(&settings));
-        assert_eq!(*calls_a.borrow(), 0);
+        // 另一个平台的启用态判定与自身计数无关。
+        // A 的退避已拉长到 300 秒，B 仍按自己的 60 秒节奏，两者互不影响。
+        assert!(a.deadline > b.deadline);
+        assert!(b.is_active(&Settings::default()));
     }
 
     #[test]
@@ -522,6 +525,25 @@ mod tests {
         assert!(!state.is_active(&settings));
         settings.opencode_enabled = true;
         assert!(state.is_active(&settings));
+    }
+
+    #[test]
+    fn enabling_a_platform_schedules_immediate_query() {
+        let start = Instant::now();
+        let mut state = slot("mock", Rc::new(RefCell::new(0)), start + Duration::from_secs(300));
+        state.activation = Activation::Setting(opencode_enabled);
+        state.active = false;
+        state.failures = 3;
+        let mut settings = Settings::default();
+        apply_activation(&mut state, &settings, start);
+        assert!(!state.active);
+        assert!(!should_fetch(&state, start));
+        // 启用瞬间：立即到点、失败计数清零。
+        settings.opencode_enabled = true;
+        apply_activation(&mut state, &settings, start);
+        assert!(state.active);
+        assert_eq!(state.failures, 0);
+        assert!(should_fetch(&state, start));
     }
 
     #[test]

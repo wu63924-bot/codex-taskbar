@@ -51,6 +51,13 @@ pub fn api_key() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// 启用前的前置条件检查；返回用户可见原因，不暴露凭据本身。
+pub fn activation_blocker() -> Option<&'static str> {
+    api_key()
+        .is_none()
+        .then_some("未检测到环境变量 OPENCODE_API_KEY，无法启用 OpenCode Go")
+}
+
 /// 非凭据指纹：FNV-1a 64 位，仅用于判断缓存是否属于当前账户。
 fn fingerprint(key: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;

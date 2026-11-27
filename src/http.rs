@@ -10,11 +10,12 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::GetLastError,
     Networking::WinHttp::{
-        INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-        WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_FLAG_NUMBER,
+        INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_FLAG_NUMBER,
         WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
         WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
     },
 };
 
@@ -177,7 +178,7 @@ pub fn get(request: &Request) -> Result<HttpResponse, ProviderError> {
     let access_type = if proxy_w.is_some() {
         WINHTTP_ACCESS_TYPE_NAMED_PROXY
     } else {
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
+        WINHTTP_ACCESS_TYPE_NO_PROXY
     };
     let session = Handle(unsafe {
         WinHttpOpen(
@@ -223,14 +224,28 @@ pub fn get(request: &Request) -> Result<HttpResponse, ProviderError> {
     if handle.0 == 0 {
         return Err(internal("无法创建网络请求"));
     }
+    // 白名单只校验初始主机；禁用自动重定向，避免认证头被带到非预期域名。
+    let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if unsafe {
+        WinHttpSetOption(
+            handle.0 as _,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            &policy as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        )
+    } == 0
+    {
+        return Err(internal("无法禁用网络重定向"));
+    }
     if let Some(token) = request.bearer {
         let header = wide(&format!("Authorization: Bearer {token}"));
-        let bytes = (header.len() - 1) * 2;
+        // dwHeadersLength 以字符（UTF-16 码元）计，不含结尾 NUL；传字节数会越界读取。
+        let length = (header.len() - 1) as u32;
         if unsafe {
             WinHttpAddRequestHeaders(
                 handle.0 as _,
                 header.as_ptr(),
-                bytes as u32,
+                length,
                 WINHTTP_ADDREQ_FLAG_ADD,
             )
         } == 0

@@ -611,10 +611,12 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
             }
             ENABLE_OPENCODE => {
                 let mut next = state.settings.clone();
-                if !next.opencode_enabled && crate::opencode::api_key().is_none() {
+                if !next.opencode_enabled
+                    && let Some(reason) = crate::opencode::activation_blocker()
+                {
                     MessageBoxW(
                         hwnd,
-                        wide("未检测到环境变量 OPENCODE_API_KEY，无法启用 OpenCode Go").as_ptr(),
+                        wide(reason).as_ptr(),
                         wide("Codex Taskbar").as_ptr(),
                         MB_OK | MB_ICONWARNING,
                     );
@@ -980,5 +982,14 @@ mod tests {
         };
         assert_eq!(view.text(101), "--");
         assert_eq!(view.summary(101), "未配置 OPENCODE_API_KEY");
+    }
+
+    #[test]
+    fn fit_keeps_whole_lines_only() {
+        assert_eq!(fit(&["a".repeat(60), "b".repeat(80)]), "a".repeat(60));
+        // 首行自身超限时按码元裁剪，保证不会返回空提示。
+        let long = "字".repeat(200);
+        let tip = fit(&[long]);
+        assert_eq!(tip.encode_utf16().count(), TIP_LIMIT);
     }
 }
