@@ -1,10 +1,11 @@
 //! OpenCode Go 平台：额度查询、响应解析与独立缓存。
 //!
-//! 事实标注：
-//! - `GET https://opencode.ai/zen/go/v1/usage` 无凭据返回 401，端点存在（已验证）。
-//! - 响应字段结构来自第三方实现 CodexBar 文档，**待验证**：本模块把「percent 是已用还是剩余」
-//!   集中在 `used_percent()` 一处，实测后只需改该函数。
-//! - 本机未配置 `OPENCODE_API_KEY`，真实账户验收尚未完成。
+//! 事实标注（依据官方文档 `https://opencode.ai/docs/console/go.md` 的「### Usage」）：
+//! - 端点 `GET https://opencode.ai/inference/go/v1/usage`，认证 `Authorization: Bearer <Go API key>`；
+//!   无有效 key 返回 401，key 无 Go 订阅返回 403（`EntitlementError`）。
+//! - 响应 `{"usage":{"rolling|weekly|monthly":{"status","percent","resetsAt"}}}`；
+//!   `percent` 是**已用**百分比（0..100），剩余 = 100 − 已用；`resetsAt` 为 ISO 8601 字符串。
+//! - 2026-11-27 本机真实 key 请求返回 401（key 未被接受），真实额度数值仍未验证。
 use crate::{
     http,
     provider::{
@@ -17,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 
-const ENDPOINT: &str = "/zen/go/v1/usage";
+/// 官方端点（`https://opencode.ai/docs/console/go.md` 「### Usage」）。
+const ENDPOINT: &str = "/inference/go/v1/usage";
 const HOST: &str = "opencode.ai";
 /// 单窗口重置秒数上限（30 天），超出视为异常数据。
 const MAX_RESET_SECONDS: u64 = 2_592_000;
@@ -67,17 +69,59 @@ fn fingerprint(key: &str) -> String {
     }
     format!("{hash:016x}")
 }
-
-/// 字段语义集中点。
-///
-/// 假设（`待验证`）：`percent`/`usagePercent` 表示**已用**百分比（0..100），
-/// `usedPercent` 同义；剩余 = 100 - 已用。若实测为「剩余」，只需改这一个函数。
+/// 字段语义（依据官方文档）：`percent` 为**已用**百分比，0..100 的整数，剩余 = 100 - 已用。
+/// 另保留 `usedPercent` / `usagePercent` 两个别名，官方只使用 `percent`。
 fn used_percent(window: &Value) -> Option<f64> {
-    ["usedPercent", "percent", "usagePercent"]
+    ["percent", "usedPercent", "usagePercent"]
         .into_iter()
         .find_map(|field| window.get(field).and_then(Value::as_f64))
         .filter(|value| value.is_finite())
         .map(|value| value.clamp(0.0, 100.0))
+}
+
+/// 解析官方 `resetsAt`：ISO 8601 UTC，形如 `2026-11-21T15:00:00.000Z`。
+fn parse_iso8601(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    if !bytes[19..]
+        .iter()
+        .all(|b| b.is_ascii_digit() || *b == b'.' || *b == b'Z')
+    {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let year = number(0..4)?;
+    let month = number(5..7)?;
+    let day = number(8..10)?;
+    let hour = number(11..13)?;
+    let minute = number(14..16)?;
+    let second = number(17..19)?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // 公历日期 → 1970-01-01 起的天数（Howard Hinnant 的 days_from_civil）。
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let year_of_era = shifted - era * 400;
+    let month_index = (month + 9) % 12;
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
 fn reset_at(window: &Value, now: u64) -> Option<i64> {
@@ -85,23 +129,27 @@ fn reset_at(window: &Value, now: u64) -> Option<i64> {
         return (seconds > 0 && seconds <= MAX_RESET_SECONDS)
             .then(|| now.saturating_add(seconds) as i64);
     }
-    if let Some(at) = window
-        .get("resetsAt")
-        .or_else(|| window.get("resets_at"))
-        .and_then(Value::as_i64)
+    let value = window.get("resetsAt").or_else(|| window.get("resets_at"))?;
+    if let Some(text) = value.as_str()
+        && let Some(at) = parse_iso8601(text)
     {
-        return (at > 0 && at < 253_402_300_800).then_some(at);
+        return Some(at);
     }
-    None
+    let at = value.as_i64()?;
+    (at > 0 && at < 253_402_300_800).then_some(at)
 }
 
 fn push_window(out: &mut Vec<QuotaWindow>, window: &Value, kind: &str, now: u64) {
-    let Some(used) = used_percent(window) else {
-        return;
+    // 官方 `status` 只有 `ok` 与 `rate-limited`；后者表示该周期已用尽。
+    let exhausted = window.get("status").and_then(Value::as_str) == Some("rate-limited");
+    let remaining = match used_percent(window) {
+        Some(used) => (100.0 - used).clamp(0.0, 100.0),
+        None if exhausted => 0.0,
+        None => return,
     };
     out.push(QuotaWindow {
         kind: kind.into(),
-        remaining: (100.0 - used).clamp(0.0, 100.0),
+        remaining,
         resets_at: reset_at(window, now),
     });
 }
@@ -359,5 +407,49 @@ mod tests {
         let provider = OpencodeProvider::new();
         assert_eq!(provider.id(), "opencode");
         assert!(window_kind::MONTHLY == "monthly");
+    }
+
+    #[test]
+    fn parses_official_go_usage_shape() {
+        // 结构与数值取自官方文档示例（仅保留额度语义字段）。
+        let value = json!({
+            "usage": {
+                "rolling": {"status": "ok", "percent": 30, "resetsAt": "2026-11-21T15:00:00.000Z"},
+                "weekly": {"status": "rate-limited", "percent": 100, "resetsAt": "2026-11-23T00:00:00.000Z"},
+                "monthly": {"status": "ok", "percent": 50, "resetsAt": "2026-12-01T00:00:00.000Z"}
+            }
+        });
+        let snapshot = parse_usage(&value, 10).unwrap();
+        assert_eq!(kinds(&snapshot), vec!["five_hour", "weekly", "monthly"]);
+        assert_eq!(
+            snapshot.window(window_kind::FIVE_HOUR).unwrap().remaining,
+            70.0
+        );
+        assert_eq!(snapshot.window(window_kind::WEEKLY).unwrap().remaining, 0.0);
+        assert_eq!(
+            snapshot.window(window_kind::MONTHLY).unwrap().remaining,
+            50.0
+        );
+        assert_eq!(
+            snapshot.window(window_kind::FIVE_HOUR).unwrap().resets_at,
+            Some(1_795_273_200)
+        );
+    }
+
+    #[test]
+    fn rate_limited_without_percent_counts_as_exhausted() {
+        let value = json!({"usage": {"weekly": {"status": "rate-limited"}}});
+        let snapshot = parse_usage(&value, 10).unwrap();
+        assert_eq!(snapshot.window(window_kind::WEEKLY).unwrap().remaining, 0.0);
+    }
+
+    #[test]
+    fn iso8601_parsing_is_bounded() {
+        assert_eq!(parse_iso8601("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(parse_iso8601("2026-11-21T15:00:00Z"), Some(1_795_273_200));
+        assert_eq!(parse_iso8601("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_iso8601("2026-11-21 15:00:00Z"), None);
+        assert_eq!(parse_iso8601("not-a-date"), None);
+        assert_eq!(parse_iso8601(""), None);
     }
 }
