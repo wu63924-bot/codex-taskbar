@@ -1,18 +1,18 @@
 # V1 验证记录
 
- ## 2026-11-26 迁移后只读复核
+## 2026-11-26 迁移后只读复核
 
- 以下为本机实际执行结果，替换此前记录作为当前状态依据。
+以下为本机实际执行结果，替换此前记录作为当前状态依据。
 
- - 迁移后交付 EXE 真实只读探针成功：7.16 秒，5h 剩余 94%、Weekly 78%、可用重置机会 2；未读取、未输出任何凭据。
- - 运行实例已从旧目录切换到 `D:\Pi-agent-Projects\多agent状态栏额度\dist\codex-taskbar.exe`；单实例、托盘图标注册与 60 秒缓存刷新确认；`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CodexTaskbar` 由程序 `repair()` 自动改写为新路径。
- - `cargo build --release` 无需重新编译，说明 `dist` 与当前源码一致；实测 SHA-256 与 `dist\SHA256SUMS.txt` 一致；`cargo test` 17 项通过，Clippy 全目标无警告。
- - `tools\test-rpc.ps1` 13 种场景通过，脚本退出码为 0（新增 `exit 0`，修正预期失败调用导致的 `$LASTEXITCODE` 外泄）。
- - `tools\test-tray.ps1` 托盘注册与单实例通过（未执行 Explorer 重启项）；`tools\test-recovery.ps1` 首次失败 60 秒退避后自动恢复通过；`tools\test-interaction.ps1` 原生菜单、左键刷新、60 秒自动刷新通过，RPC 查询中退出 7 ms。
- - 本次实例由无代理变量的 shell 启动，日志 `proxy_variables=none`，真实查询成功；代理变量存在时的继承行为沿用此前记录，本次未新增验证。
- - 历史日志显示 `account/read` 曾连续 18 次 15 秒（CLI 侧超时）`rpc_code=-32603` 失败并退避至 300 秒后恢复；根因未定位，不视为已修复。
- - 旧目录已重命名为 `C:\Users\wy\Documents\ChatGPT\codex-token状态栏-已归档-20261126`（可逆归档，未删除）。
- - 未验证项（Win10、DPI/主题视觉、睡眠唤醒、真实断网、登录自启动、2 小时以上运行）不受本次复核影响，仍未通过。
+- 迁移后交付 EXE 真实只读探针成功：7.16 秒，5h 剩余 94%、Weekly 78%、可用重置机会 2；未读取、未输出任何凭据。
+- 运行实例已从旧目录切换到 `D:\Pi-agent-Projects\多agent状态栏额度\dist\codex-taskbar.exe`；单实例、托盘图标注册与 60 秒缓存刷新确认；`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CodexTaskbar` 由程序 `repair()` 自动改写为新路径。
+- `cargo build --release` 无需重新编译，说明 `dist` 与当前源码一致；实测 SHA-256 与 `dist\SHA256SUMS.txt` 一致；`cargo test` 17 项通过，Clippy 全目标无警告。
+- `tools\test-rpc.ps1` 13 种场景通过，脚本退出码为 0（新增 `exit 0`，修正预期失败调用导致的 `$LASTEXITCODE` 外泄）。
+- `tools\test-tray.ps1` 托盘注册与单实例通过（未执行 Explorer 重启项）；`tools\test-recovery.ps1` 首次失败 60 秒退避后自动恢复通过；`tools\test-interaction.ps1` 原生菜单、左键刷新、60 秒自动刷新通过，RPC 查询中退出 7 ms。
+- 本次实例由无代理变量的 shell 启动，日志 `proxy_variables=none`，真实查询成功；代理变量存在时的继承行为沿用此前记录，本次未新增验证。
+- 历史日志显示 `account/read` 曾连续 18 次 15 秒（CLI 侧超时）`rpc_code=-32603` 失败并退避至 300 秒后恢复；根因未定位，不视为已修复。
+- 旧目录已重命名为 `C:\Users\wy\Documents\ChatGPT\codex-token状态栏-已归档-20261126`（可逆归档，未删除）。
+- 未验证项（Win10、DPI/主题视觉、睡眠唤醒、真实断网、登录自启动、2 小时以上运行）不受本次复核影响，仍未通过。
 
 ## 2026-10-12 额度故障诊断修复
 
