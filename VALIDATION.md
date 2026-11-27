@@ -64,6 +64,19 @@
 - 因此真实额度数值、五小时/周/月读数、恢复时间与官方控制台比对仍然**未验证**；需要从 Console → API → personal API keys 重新复制有效 key。
 - 本轮验证：`cargo test` **55 项**（新增官方形状、`rate-limited` 无 percent、ISO 8601 边界）、Clippy 无警告、release **556,544 字节**；`test-rpc`、`test-tray`、`test-recovery`、`test-interaction`（7 ms）、`test-opencode`（阻塞 24 秒 + 独立退避 + 阻塞中退出）全部通过。
 
+**真实账户验收（第四轮，2026-11-27）**：带 User 作用域 key 的四种请求组合全部返回 401。
+
+| 请求 | 结果 |
+|---|---|
+| `GET /inference/go/v1/usage` + `Authorization: Bearer`（经系统代理） | 401 `AuthError` |
+| `GET /inference/go/v1/usage` + `Authorization: Bearer`（直连，不走代理） | 401 |
+| `GET /inference/go/v1/usage` + `x-api-key` | 401 |
+| `GET /inference/go/v1/models` + `Authorization: Bearer` | 401 |
+
+四种组合结果一致，说明不是端点、请求头或代理问题，而是该 key 值不被服务端接受；程序侧读取与传递正常（日志 `认证失效（HTTP 401），请检查 OpenCode API Key`，300 秒退避）。响应体结构为 `{"type":"error","error":{"type":"AuthError","message":"<12 字符>"}}`。
+
+因此真实额度数值、五小时/周/月读数、恢复时间与官方控制台比对仍未取得；需要重新生成或重新写入有效的 Go personal API key（建议用系统「环境变量」界面或 `[Environment]::SetEnvironmentVariable(...,'User')`，避免 `setx` 对特殊字符的转义问题）。
+
 ## 2026-11-27 P3：OpenCode Go 接入与双平台状态栏
 
 以下为本机实际执行结果；测试所用可执行文件为 `target\release\codex-taskbar.exe`（P3 构建，546,816 字节），`dist\codex-taskbar.exe` 未被替换。
