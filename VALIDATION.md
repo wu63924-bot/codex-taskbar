@@ -49,6 +49,28 @@
 - 任务栏自动隐藏、全屏应用、睡眠唤醒：需改动系统设置或中断桌面，本轮未执行。
 - 菜单全部选项的点击：仅抽样验证字号一项。
 
+## 2026-11-27 P5-V 后续：三档显示模式与显隐去抖
+
+### 已验证（本机 Win11 build 26200，1920×1080，96 DPI，构建 606,208 字节）
+
+- `cargo test` 74 项通过；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过。
+- `mode` 恢复三档 `tray`/`taskbar`/`both`；「仅任务栏」模式由 `update()` 的 `shows_tray()` 判断，不调用 `Shell_NotifyIconW(NIM_ADD)`。主托盘 UIA 树中无本程序按钮；点开「显示隐藏的图标」后溢出区（`TopLevelWindowForOverflowXamlIsland`）共 8 个图标，无本程序。
+- 展开系统托盘溢出面板期间（18 秒采样，面板 `IsWindowVisible=1`）：浮层 `CodexTaskbar.QuotaOverlay` 的 `IsWindowVisible` 恒为 1，`SHQueryUserNotificationState` 恒为 5（`QUNS_ACCEPTS_NOTIFICATIONS`），日志无新增 `taskbar_hidden`。
+- 溢出按钮点击坐标实测为 (1717,1064)（UIA 名称「显示隐藏的图标」，矩形 1705,1048,24,32）；此前用 1725 以上坐标点击不生效。
+
+### 本轮改动
+
+- `suppressed()` 不再把 `QUNS_BUSY` 计入抑制条件，只保留 `QUNS_RUNNING_D3D_FULL_SCREEN` 与 `QUNS_PRESENTATION_MODE`；`QUNS_BUSY` 覆盖开始菜单、任务视图、任务栏弹出层等普通交互，会造成浮层误隐藏。
+- 抑制与几何识别失败各自需要连续两轮（约 10 秒）才隐藏（`SUPPRESS_STREAK = 2`），短暂状态不再让浮层闪烁。
+- 放置失败（`place()` 返回 `None`）从静默 `hide()` 改为记 `taskbar_hidden reason=place`，便于后续定位。
+- 撤销 `b1ea593` 的「图标常驻 + `mode` 两档」，恢复到三档；「仅任务栏」模式完全不注册托盘图标（用户要求只要任务栏浮层）。
+
+### 未验证 / 未通过
+
+- 开始菜单、任务视图长时间停留时浮层是否保持可见（未逐项采样）。
+- 真实全屏游戏、演示模式的抑制路径未实机触发。
+- 托盘区无图标的结论来自 UIA 枚举，未做截图比对。
+
 ## 2026-11-27 P5：任务栏额度浮层
 
 ### 已验证（本机 Win11 build 26200，1920×1080，96 DPI）

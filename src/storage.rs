@@ -64,15 +64,19 @@ impl Default for TaskbarSettings {
     }
 }
 impl TaskbarSettings {
-    /// 合法化的显示模式；非法值与旧的 `taskbar` 都归一到 `both`（托盘图标常驻）。
+    /// 合法化的显示模式；非法值回退到 `tray`。
     pub fn mode(&self) -> &str {
         match self.mode.as_str() {
-            "both" | "taskbar" => "both",
+            "taskbar" => "taskbar",
+            "both" => "both",
             _ => "tray",
         }
     }
     pub fn shows_taskbar(&self) -> bool {
-        self.mode() == "both"
+        matches!(self.mode(), "taskbar" | "both")
+    }
+    pub fn shows_tray(&self) -> bool {
+        !matches!(self.mode(), "taskbar")
     }
     /// 合法化的锚点。
     pub fn anchor(&self) -> &str {
@@ -194,6 +198,7 @@ mod tests {
         let defaults = TaskbarSettings::default();
         assert_eq!(defaults.mode(), "tray");
         assert!(!defaults.shows_taskbar());
+        assert!(defaults.shows_tray());
 
         let mut settings = TaskbarSettings {
             mode: "unknown".into(),
@@ -203,9 +208,9 @@ mod tests {
         settings.mode = "both".into();
         assert!(settings.shows_taskbar());
         settings.mode = "taskbar".into();
-        // 图标常驻后，旧的「仅任务栏」并入「任务栏 + 托盘」，避免出现第二个无差别模式。
-        assert_eq!(settings.mode(), "both");
+        assert_eq!(settings.mode(), "taskbar");
         assert!(settings.shows_taskbar());
+        assert!(!settings.shows_tray());
         settings.anchor = "top".into();
         assert_eq!(settings.anchor(), "center");
         settings.font_size = 0;

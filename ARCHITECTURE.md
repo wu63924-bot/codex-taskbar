@@ -382,12 +382,12 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 | 左键 / 右键浮层 | `PostMessage(ACTION)`：左键 `refresh_now(source=taskbar)` 立即刷新，右键复用托盘菜单 |
 | 悬停浮层 | `WM_MOUSEMOVE` 起 600 ms 定时器 → `PostMessage(HOVER, 1)`；`WM_MOUSELEAVE` → `PostMessage(HOVER, 0)` |
 
-隐藏条件：`SHAppBarMessage(ABM_GETSTATE)` 报告自动隐藏且 `Shell_TrayWnd` 不可见；`SHQueryUserNotificationState` 为 `QUNS_BUSY`/全屏/演示；几何识别失败；绘制失败。首次发生写 `taskbar_hidden reason=<固定分类>`，恢复后清零。手动刷新（浮层左键或菜单「立即刷新」）写 `refresh_requested source=taskbar|menu`。
+隐藏条件：`SHAppBarMessage(ABM_GETSTATE)` 报告自动隐藏且 `Shell_TrayWnd` 不可见；`SHQueryUserNotificationState` 为 `QUNS_RUNNING_D3D_FULL_SCREEN` 或 `QUNS_PRESENTATION_MODE`（不含 `QUNS_BUSY`——该值覆盖开始菜单、任务视图、任务栏弹出层等普通交互，会误判为应隐藏）；几何识别失败；放置失败（`reason=place`）；绘制失败。抑制与几何识别失败各自连续两轮（约 10 秒）才隐藏，避免展开系统托盘面板等短暂状态造成闪烁。首次发生写 `taskbar_hidden reason=<固定分类>`，恢复后清零。手动刷新（浮层左键或菜单「立即刷新」）写 `refresh_requested source=taskbar|menu`。
 
 ### 16.6 回退与安全
 
 - 浮层创建失败：日志 `taskbar_attach_failed fallback=tray`，把设置写回 `tray`。
-- 托盘图标常驻：`update()` 不再按浮层可见性增删图标，只有显式退出才移除；`mode` 只剩 `tray` 与 `both`，旧值 `taskbar` 自动归一到 `both`（避免出现两个无差别模式）。
+- 托盘图标按模式注册：`update()` 以 `settings.taskbar.shows_tray()` 决定是否 `Shell_NotifyIconW(NIM_ADD)`；「仅任务栏」模式完全不注册图标（避免出现用户不想要的托盘项），只有显式退出才移除。`mode` 保留三档 `tray`/`taskbar`/`both`，其余值回退 `tray`。
 - 不新增网络请求：`taskbar_data` 只读 `Views`，与托盘共用同一份快照与缓存。
 - 主题：`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme`；读取失败按深色处理。
 - 悬停提示：使用自绘分层窗口 `CodexTaskbar.QuotaTip`（`WS_EX_TRANSPARENT`，不拦截输入）。浮层收到 `WM_MOUSEMOVE` 用 `SetTimer` 起 600 ms 延时、`WM_MOUSELEAVE` 收起，再通过 `taskbar::HOVER`（`WM_APP+4`）请宿主渲染 `details()` 文本。系统 tooltip 路径已移除：本机 comctl32 v5.82 上 `TTM_ADDTOOLW` 恒失败，保留窗口会在鼠标消息下崩在 comctl32（`0xc0000005`）。

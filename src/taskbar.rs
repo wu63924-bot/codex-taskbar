@@ -37,6 +37,8 @@ pub const HOVER: u32 = WM_APP + 4;
 const TIP_CLASS: &str = "CodexTaskbar.QuotaTip";
 const TIP_TIMER: usize = 1;
 const TIP_DELAY_MS: u32 = 600;
+/// 连续多少轮检测到抑制才隐藏浮层（每轮 5 秒）。
+const SUPPRESS_STREAK: u32 = 2;
 /// 浮层窗口类名，同时供探测脚本识别。
 pub const CLASS: &str = "CodexTaskbar.QuotaOverlay";
 /// 内容区左右留白与上下留白（逻辑像素）。
@@ -314,12 +316,11 @@ unsafe fn suppressed() -> bool {
                 return true;
             }
         }
+        // 只认真全屏/演示态。`QUNS_BUSY` 覆盖面过宽（开始菜单、任务视图、任务栏弹出层等
+        // 普通交互都可能命中），会把浮层误判为应隐藏，因此不参与判断。
         let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
         if SHQueryUserNotificationState(&mut state) >= 0
-            && matches!(
-                state,
-                QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
-            )
+            && matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
         {
             return true;
         }
@@ -867,6 +868,10 @@ pub struct Taskbar {
     visible: bool,
     /// 连续隐藏次数：只在状态首次变化时记录日志，避免刷屏。
     hidden_streak: u32,
+    /// 连续被抑制的轮数：用于避免浮层因瞬间状态切换而闪烁。
+    suppressed_streak: u32,
+    /// 连续几何识别失败轮数：布局短暂变化时先保持原样。
+    geometry_streak: u32,
 }
 
 impl Taskbar {
@@ -930,6 +935,8 @@ impl Taskbar {
                 signature: 0,
                 visible: false,
                 hidden_streak: 0,
+                suppressed_streak: 0,
+                geometry_streak: 0,
             })
         }
     }
@@ -942,13 +949,24 @@ impl Taskbar {
         }
         unsafe {
             if suppressed() {
-                self.hide_with("suppressed");
-                return;
+                self.suppressed_streak = self.suppressed_streak.saturating_add(1);
+                // 短暂的状态切换（展开系统托盘面板、临时全屏）不隐藏浮层，连续两轮才隐藏。
+                if self.suppressed_streak >= SUPPRESS_STREAK {
+                    self.hide_with("suppressed");
+                    return;
+                }
+            } else {
+                self.suppressed_streak = 0;
             }
             let Some(geometry) = geometry() else {
-                self.hide_with("geometry");
+                self.geometry_streak = self.geometry_streak.saturating_add(1);
+                // 任务栏布局短暂变化（展开托盘面板、Explorer 重排）时先保持原样，连续两轮失败才隐藏。
+                if self.geometry_streak >= SUPPRESS_STREAK {
+                    self.hide_with("geometry");
+                }
                 return;
             };
+            self.geometry_streak = 0;
             let cells = cells(data, settings);
             let light = system_light_theme();
             let palette = palette(light, settings);
@@ -974,7 +992,7 @@ impl Taskbar {
             let mut width = estimate.max(scale(MIN_WIDTH, dpi));
             for _ in 0..3 {
                 let Some(rect) = place(&geometry, width, height, settings) else {
-                    self.hide();
+                    self.hide_with("place");
                     return;
                 };
                 let mut hasher = DefaultHasher::new();
