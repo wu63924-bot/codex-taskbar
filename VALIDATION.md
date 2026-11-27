@@ -2,18 +2,19 @@
 
 ## 2026-11-27 P3：OpenCode Go 接入与双平台状态栏
 
-以下为本机实际执行结果；测试所用可执行文件为 `target\release\codex-taskbar.exe`（P3 构建，546,304 字节），`dist\codex-taskbar.exe` 未被替换。
+以下为本机实际执行结果；测试所用可执行文件为 `target\release\codex-taskbar.exe`（P3 构建，546,816 字节），`dist\codex-taskbar.exe` 未被替换。
 
-- `cargo test` 50 项通过（P2 的 26 项一项未删、断言未放宽，新增 24 项）。
+- `cargo test` 52 项通过（P2 的 26 项一项未删、断言未放宽，新增 26 项）。
   - OpenCode 数据层 11 项：两种响应形状、三窗口、缺失字段不入集合、真实 0%、越界与非法数值、无效重置时间、非法 JSON、空负载、指纹稳定性。
-  - 调度与隔离 8 项：按平台退避、认证/403 ≥300 秒、最小 deadline、禁用不调度、双平台隔离、启用跟随设置、视图只含启用平台、成功清零。
-  - 界面 5 项：单平台 Tooltip 与 P2 逐字一致（首行 `Codex Usage`）、多平台摘要优先、Tooltip ≤127 UTF-16、主平台回退、平台标签与菜单标题。
+  - 调度与隔离 9 项：按平台退避、认证/403 ≥300 秒、最小 deadline、禁用不调度、双平台隔离、启用跟随设置、启用瞬间立即查询、视图只含启用平台、成功清零。
+  - 界面 6 项：单平台 Tooltip 与 P2 逐字一致（首行 `Codex Usage`）、多平台摘要优先、Tooltip ≤127 UTF-16、整行取舍、主平台回退、平台标签与菜单标题。
 - `cargo clippy --all-targets -- -D warnings` 通过，无警告；`cargo build --release` 通过。
 - `tools\test-rpc.ps1` 13/13（退出码 0），脚本断言未修改，说明 `--probe` 输出结构与 P2 一致。
 - `tools\test-tray.ps1` 托盘注册与单实例 Pass（未执行 Explorer 重启项）。
 - `tools\test-recovery.ps1` 首次失败不立即重试、60 秒退避后自动恢复 Pass。
 - `tools\test-interaction.ps1` 原生菜单、左键刷新、60 秒自动刷新 Pass，查询中退出 7 ms。
 - `--probe` 键集与 P2 基线完全一致（`five_hour/weekly/reset_count/reset_details/fetched_at`），读数 5h 98%、Weekly 78%、可用重置机会 2。
+- WinHTTP 请求链实测（隔离目录，`OPENCODE_API_KEY` 设为**自造的无效值**，非真实凭据）：禁用自动重定向成功、认证头设置成功、`GET https://opencode.ai/zen/go/v1/usage` 返回 **401**，映射为「认证失效（HTTP 401），请检查 OpenCode API Key」并按认证类退避 300 秒；日志无密钥、无响应原文、无 URL。此条只证明调用链与错误映射可用，不证明额度字段结构。
 - 双平台离线验证（隔离 `LOCALAPPDATA`、未配置 `OPENCODE_API_KEY`）：
   - `opencode_enabled=false`：日志只有 `monitor_started`、`proxy_variables=none`、`proxy_source=system` 与 Codex 的重试行，无任何 OpenCode 记录 → 禁用平台不发请求。
   - `opencode_enabled=true` 且主平台为 OpenCode：Codex 与 OpenCode 各自 `retry_scheduled failures=1`，OpenCode 为 300 秒、Codex 为 60 秒 → 独立失败计数与独立退避，一方失败不影响另一方。

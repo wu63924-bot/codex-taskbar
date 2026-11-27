@@ -40,8 +40,9 @@ P3 已实现：OpenCode Go Provider（WinHTTP）、双平台调度与状态栏�
 - 10 分钟资源采样：主程序平均 Working Set 9.68 MiB，全链路平均 82.63 MiB，最大子进程数 2
 
 - 2026-11-27 P3 实现：新增 `src/http.rs`（WinHTTP、白名单、超时、代理优先级、RAII）与 `src/opencode.rs`（额度解析、指纹缓存、Provider）；`worker` 改为 `Vec<Slot>` + `Activation` 注入启用判定；`tray` 改为 `Views` 渲染、多平台 Tooltip、主图标平台切换与启用开关；`provider`/`codex`/`storage` 相应扩展
-- 2026-11-27 P3 验证：`cargo test` 50 项通过、Clippy 无警告、Release 构建通过（546,304 字节）；`test-rpc` 13/13、`test-tray`、`test-recovery`、`test-interaction`（退出 7 ms）全通过；`--probe` 键集与 P2 基线一致
+- 2026-11-27 P3 验证：`cargo test` 52 项通过、Clippy 无警告、Release 构建通过（546,816 字节）；`test-rpc` 13/13、`test-tray`、`test-recovery`、`test-interaction`（退出 7 ms）全通过；`--probe` 键集与 P2 基线一致
 - 2026-11-27 P3 双平台离线验证：`opencode_enabled=false` 时日志无任何 OpenCode 记录（不发请求）；启用且无凭据时 OpenCode 独立失败并 300 秒退避，Codex 的 60 秒退避不受影响；日志新增 `proxy_source=system`，未出现密钥或响应原文
+- 2026-11-27 P3 WinHTTP 调用链实测：用自造无效 key 请求 `zen/go/v1/usage` 返回 401，按认证类退避 300 秒；同时确认禁用自动重定向与认证头设置成功。仅证明调用链与错误映射，不代表额度字段结构已验证
 - 2026-11-27 P3 性能短采样：25 秒隔离目录运行，Working Set 10.52 MiB、Private 1.74 MiB、5 线程、161 句柄（对比 P2 运行实例 9.67 MiB，增幅 <2 MiB 目标内）
 详细记录见 `VALIDATION.md`、`PERFORMANCE.md`。
 
@@ -92,4 +93,4 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-结果（P3，2026-11-27）：`cargo test` 50 项通过；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过（546,304 字节）；`tools\test-rpc.ps1` 13/13（退出码 0）、`test-tray.ps1`（注册与单实例，未重启 Explorer）、`test-recovery.ps1`（60 秒退避后自动恢复）、`test-interaction.ps1`（菜单、左键刷新、60 秒调度、查询中退出 7 ms）全部通过；`--probe` 输出键集与 P2 基线一致。`dist\codex-taskbar.exe` 未被替换，哈希仍为 `FF7FE0A8…FD6B`，测试结束后已恢复该程序运行。
+结果（P3，2026-11-27）：`cargo test` 52 项通过；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过（546,816 字节）；`tools\test-rpc.ps1` 13/13（退出码 0）、`test-tray.ps1`（注册与单实例，未重启 Explorer）、`test-recovery.ps1`（60 秒退避后自动恢复）、`test-interaction.ps1`（菜单、左键刷新、60 秒调度、查询中退出 7 ms）全部通过；`--probe` 输出键集与 P2 基线一致。`dist\codex-taskbar.exe` 未被替换，哈希仍为 `FF7FE0A8…FD6B`，测试结束后已恢复该程序运行。
