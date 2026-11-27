@@ -1,6 +1,6 @@
 # ARCHITECTURE：多平台额度托盘
 
-状态：P1 设计稿。第 2、3、6、7、8、10 节的「目标」部分均为**设计，尚未实现**；第 1 节为已交付的现状。
+状态：P2 已实现（2026-11-27）；第 1–9 节描述现已落地的架构与验证方式，第 10–13 节为扩展方式、风险、调研结论与实现记录。
 标注：`已验证`＝源码或官方文档核实；`待验证`＝第三方资料或未实测；`假设`＝设计推测。
 
 ## 1. 当前架构（已实现）
@@ -43,7 +43,7 @@ storage::save("cache.json") / log()（仅分类字段）
 - `tray.rs:40-110` 的 `View::usable/text/tooltip` 硬编码 Codex 的 5h/Weekly 语义。
 - `storage::Cache` 字段即 Codex 语义（`storage.rs:13-29`）。
 
-## 2. 目标架构（设计，未实现）
+## 2. 目标架构（P2 已实现）
 
 在 worker 与具体平台之间插入 `provider` 层：worker 面向 `Provider` 列表，tray 面向「平台视图列表」。平台差异用**数据**（窗口列表、能力标志）表达，不用 `if platform == ...` 分支。
 
@@ -71,75 +71,83 @@ src/diagnostics.rs 小改 classify 增加平台参数（401 文案平台化）�
 其他文件          不动  main.rs/storage.rs/startup.rs/icon.rs
 ```
 
-## 3. Provider 接口（最小设计）
+## 3. Provider 接口（已实现，`src/provider.rs`）
 
 ```rust
-pub enum WindowKind { FiveHour, Weekly, Monthly }
-
-/// 静态描述：平台差异用数据表达，避免 per-platform 分支
-pub struct ProviderInfo {
-    pub id: &'static str,                 // "codex" | "opencode"
-    pub display: &'static str,            // "Codex" | "OpenCode Go"
-    pub windows: &'static [WindowKind],   // Codex: [FiveHour, Weekly]
-    pub reset_credits: bool,              // Codex=true；OpenCode Go=false（假设）
-    pub needs_process: bool,              // Codex=true（子进程）；OpenCode=false
+pub mod window_kind {
+    pub const FIVE_HOUR: &str = "five_hour";
+    pub const WEEKLY: &str = "weekly";
 }
 
-pub struct FetchCtx<'a> {
-    pub timeout: std::time::Duration,
-    pub stop: &'a std::sync::atomic::AtomicBool,
-    pub wake: Option<usize>,              // 复用现有 SetEvent 唤醒
-}
+pub enum ErrorKind { Auth, Denied, Network, Timeout, RateLimited, Parse, Internal, Unknown }
 
-pub struct FetchOutcome {
-    pub snapshot: usage::Snapshot,
-    pub account_key: Option<String>,      // Codex 指纹；OpenCode=None
-}
-
-pub struct FetchError {
-    pub category: String,                 // 复用 diagnostics 的中文分类串
+pub struct ProviderError {
+    pub kind: ErrorKind,
+    pub message: String,              // 用户可见中文文案，仅用于展示与日志
     pub retry_after: Option<u64>,
 }
 
-pub trait Provider: Send {
-    fn info(&self) -> &'static ProviderInfo;
-    /// 阻塞查询；内部分段等待 stop/wake，超时返回网络超时分类
-    fn fetch(&mut self, ctx: &FetchCtx<'_>) -> Result<FetchOutcome, FetchError>;
-    /// 推送更新探测，默认无（仅 Codex 有 stdout 通知）
-    fn drain_updates(&mut self) -> Result<bool, String> { Ok(false) }
-    /// 失败后是否必须销毁重建（Codex 子进程=true，HTTP=false）
-    fn reset_on_failure(&self) -> bool { false }
+pub struct QuotaWindow { pub kind: String, pub remaining: f64, pub resets_at: Option<i64> }
+pub struct QuotaSnapshot {
+    pub windows: Vec<QuotaWindow>,    // 条目缺失 = 额度未知；remaining == 0.0 = 真实耗尽
+    pub reset_count: Option<u64>,
+    pub reset_details: Vec<ResetCredit>,
+    pub fetched_at: u64,
+}
+
+pub struct FetchCtx { pub wake: Option<usize>, pub stop: Arc<AtomicBool> }
+pub struct FetchOutput { pub snapshot: QuotaSnapshot, pub account_key: Option<String> }
+
+pub trait Provider {                  // 不强制 Send：仅在 worker 线程内构造与使用
+    #[allow(dead_code)]
+    fn id(&self) -> &'static str;     // "codex"；P3 多平台注册使用
+    fn fetch(&mut self, ctx: &FetchCtx) -> Result<FetchOutput, ProviderError>;
+    fn on_wake(&mut self) -> Result<bool, ProviderError> { Ok(false) }  // 推送通知
+    fn on_success(&mut self) {}
+    fn on_failure(&mut self, _error: &ProviderError) -> Option<String> { None }
 }
 ```
 
-粒度论证：一个 `fetch` + 一个可选 `drain_updates` 覆盖「本地子进程 stdio」与「HTTPS」两种传输；窗口数量与类型差异由 `Snapshot` 的 `Option` 字段 + `ProviderInfo.windows` 表达；错误用统一分类串，使 `worker` 现有的 `diagnostics::retry/auth` 退避逻辑零改动复用。不引入 async runtime、不引入消息队列。
+与 P1 设计稿的差异（均为落地简化，理由如下）：
 
-错误与认证状态不得只靠字符串匹配：现有 `diagnostics::auth()`（`diagnostics.rs:91-93`）用「认证失效 / 已登录 / 登录方式」子串判断，`retry()` 依赖它触发 ≥300 秒退避。401 文案按平台改写时，必须满足以下之一，否则认证类退避会静默失效：(a) 平台化文案保留上述关键字；(b) `FetchError` 增加结构化 `auth_invalid: bool`，`retry()` 改用它。P2 推荐 (b)，从根上解除文案与退避逻辑的耦合；若选 (a)，须补回归测试锁定关键字。
+- 未引入 `ProviderInfo`／`WindowKind` 枚举：窗口种类由 `QuotaWindow.kind` 与 `window_kind` 常量表达，`reset_count: None` 即表示平台无此概念，避免为单平台新增无消费者的静态描述结构。
+- 未在 `FetchCtx` 加 `timeout`：超时由实现内部负责（Codex 沿用 30 秒 RPC 超时），给接口加字段才是过度设计。
+- `drain_updates` → `on_wake`；`reset_on_failure` → `on_failure`（返回失败前观察到的账户指纹，供上层判断账户切换）。
+- 错误由 `FetchError{category}` 改为 `ProviderError{kind, message, retry_after}`：`kind` 驱动退避与清缓存，不再依赖文案匹配。
+- trait 去掉 `Send`：`codex::Server` 持有 Win32 句柄，Provider 只在 worker 线程内使用，去掉约束可避免 `unsafe impl Send`，代价为零。
 
 ## 4. 统一额度数据模型
 
 ```rust
-pub struct Window {
-    pub remaining: f64,          // 0..=100，向下取整展示
-    pub resets_at: Option<i64>,  // None = 平台未提供
-}
-
-pub struct Snapshot {
-    pub five_hour: Option<Window>,
-    pub weekly: Option<Window>,
-    #[serde(default)] pub monthly: Option<Window>,   // 新增；旧 cache.json 可直接读
-    pub reset_count: Option<u64>,                    // None = 平台无此概念
+// 内存模型（src/provider.rs）：可扩展窗口集合，新增平台只加 kind
+pub struct QuotaWindow { pub kind: String, pub remaining: f64, pub resets_at: Option<i64> }
+pub struct QuotaSnapshot {
+    pub windows: Vec<QuotaWindow>,
+    pub reset_count: Option<u64>,
     pub reset_details: Vec<ResetCredit>,
     pub fetched_at: u64,
 }
+
+// 磁盘与 --probe 沿用旧结构（src/usage.rs，本轮未改动）
+pub struct Snapshot {
+    pub five_hour: Option<Window>,
+    pub weekly: Option<Window>,
+    pub reset_count: Option<u64>,
+    pub reset_details: Vec<ResetCredit>,
+    pub fetched_at: u64,
+}
+
+// 双向转换：five_hour ↔ kind="five_hour"，weekly ↔ kind="weekly"，其余 kind 不落盘
+impl From<Snapshot> for QuotaSnapshot { /* ... */ }
+impl From<&QuotaSnapshot> for Snapshot { /* ... */ }
 ```
 
 规则：
 
-- 字段缺失一律 `None` → 显示「未知」，绝不落 0/100（沿用 `usage.rs` 与 AGENTS 红线）。
-- 过期/缓存/估算标记留在视图层：`PlatformView { usable(), unverified_cache, error }`，每个平台各持一份 30 分钟 TTL 判定。
-- 缓存文件按平台拆分：`cache.json`（Codex，结构不变，旧文件可直接读）+ `cache-opencode.json`（新增，schema 相同，`account_key` 为空串）。**不引入版本号**：新增字段用 `#[serde(default)]`，分文件隔离使 P2 零迁移风险。
-- 磁盘校验需区分平台：现有 `Cache::valid()`（`storage.rs:19-28`）要求 `account_key` 为 16 位十六进制，OpenCode 无账户指纹会永远校验失败。因此扩展为 `Cache::valid_for(platform)`：Codex 沿用现有三条件；OpenCode 跳过 `account_key` 条件，只校验时钟不超前、百分比范围与 `reset_details` 上限。该差异必须在 P3 落地前写进代码，否则 OpenCode 的 30 分钟缓存与重启恢复会失效。
+- 条目缺失表示「额度未知」，`remaining == 0.0` 表示真实耗尽；`resets_at: None` 表示平台未提供。两者都不会落成 0 或 100。
+- 过期与缓存标记留在视图层：`View { usable(), unverified_cache, error }`，P2 单平台一份，P3 起每平台一份，30 分钟 TTL 判定不变。
+- **磁盘格式不迁移**：`storage::Cache` 与 `usage::Snapshot` 结构保持原样，内存 `QuotaSnapshot` 与磁盘 `Snapshot` 通过双向 `From` 转换（`provider.rs`）。旧 `cache.json` 可直接读入，未知 kind 不落盘，`--probe` 输出与之同构。
+- P3 待办：`cache-opencode.json` 需要独立校验。现有 `Cache::valid()`（`storage.rs:19-28`）要求 16 位十六进制 `account_key`，OpenCode 无指纹会永远校验失败，届时扩展为 `Cache::valid_for(platform)` 或独立结构。
 
 ## 5. 模块依赖关系
 
@@ -152,14 +160,14 @@ startup / icon 为叶子模块，不反向依赖
 
 约束：`provider` 不依赖 `tray`（避免 UI 与采集耦合）；`http` 不依赖 `usage`/`diagnostics`（纯传输层）；错误文案统一由 `diagnostics` 产出。
 
-## 6. 数据流与并发（目标）
+## 6. 数据流与并发
 
 - **单 worker 线程顺序轮询**（否决每平台一线程）：HTTP 查询亚秒级，Codex RPC 上限 30 秒，串行最坏叠加约 1 分钟可接受；保留现有 `SetEvent` 唤醒与 `WaitForSingleObject` 等待模型，线程数不增加，符合内存目标。
 - 每个平台独立 `ProviderState { failures, deadline, last_error, account_key, view }`，退避完全独立；手动刷新与睡眠唤醒对全部平台置 `refresh`。
 - 失败隔离：某平台失败只清该平台的快照与账户键，其他平台照常发布 `UPDATE`。
 - 退出回收：`Worker::Drop` → join 线程 → `Server::Drop` 关闭 Job Object 杀整棵子进程树；HTTP 平台无资源需回收。
 
-## 7. 刷新与缓存机制（目标）
+## 7. 刷新与缓存机制
 
 | 项 | 规则 | 现状可否复用 |
 |---|---|---|
@@ -208,7 +216,7 @@ startup / icon 为叶子模块，不反向依赖
 
 推荐 WinHTTP。**代理语义差异（重要）**：现有 Codex 路径沿用进程继承的 `HTTP_PROXY` 等环境变量；WinHTTP 默认读系统代理配置而非环境变量。实现须显式判断：检测到代理环境变量时用 `WINHTTP_OPTION_PROXY` 显式设置，否则用自动代理。`proxy_summary()` 的日志口径同步扩展为「代理来源」，仍只记变量名与存在性，不记值。
 
-## 9. 测试策略（目标）
+## 9. 测试策略
 
 1. 单元测试：OpenCode 响应解析（缺字段、百分比越界、`resetInSec` 缺失 → 未知而非 0）、多平台 Tooltip 127 UTF-16 截断、`classify` 平台化后各状态、`Snapshot` 向后兼容（旧 `cache.json` 反序列化）。
 2. HTTP 模拟（不联网、不用真实 key）：`http.rs` 抽出 `fn get(&self, url, headers) -> Result<HttpResponse, HttpError>`，测试注入本地桩；新增 `--probe-opencode <json 文件>` 模式读取本地响应体（复用现有 `--probe` 思路）。
@@ -266,3 +274,22 @@ startup / icon 为叶子模块，不反向依赖
 - https://opencode.ai/docs/console/go/
 - https://opencode.ai/docs/console/api/usage-export/
 - https://github.com/steipete/CodexBar（`docs/opencode.md`、`docs/opencodego.md`，main 分支）
+
+## 13. P2 实现记录（2026-11-27）
+
+本轮完成 Provider 抽象与 Codex 迁移，改动 5 个文件、新增 1 个文件，Codex 行为逐项等价。
+
+| 事项 | 落地结果 |
+|---|---|
+| 内存模型 | `QuotaSnapshot{windows:Vec<QuotaWindow>}`，新增平台只需新增 `window_kind` 常量，不再新增固定字段 |
+| 磁盘与 `--probe` | 仍用 `usage::Snapshot` 旧结构，靠双向 `From` 转换；`cache.json` 未迁移，旧文件可直接读入，未知 kind 不落盘 |
+| 结构化错误 | `ErrorKind` 八值（Auth、Denied、Network、Timeout、RateLimited、Parse、Internal、Unknown），覆盖用户要求的六类并额外区分 403 与未分类；`diagnostics::classify_kind` 为唯一分类点，`retry()` 只吃 `ErrorKind`，认证与 403 仍 ≥300 秒（与基线 `error.contains("HTTP 403")` 等价） |
+| 调度 | 保留单 worker；`Vec<Slot>` 每平台独立 `deadline/failures`，`next_deadline` 取最小值；`schedule_success`/`schedule_failure` 为纯函数并单测 |
+| 退出 | `Worker::Drop` → stop → SetEvent → join → 各 Provider drop（`CodexProvider::on_failure` 置 `Server=None`，由 `Server::Drop` 关 Job 杀进程树）；实测查询中退出 7 ms，与改造前一致 |
+| 测试 | 26 项（原 17 + 新增 9）：窗口集合双向转换、缺失≠0%、未知 kind 不落盘、旧缓存读入、错误分类全覆盖、退避表、按平台隔离、最小 deadline、成功清零 |
+
+后续决策点：
+
+- `Cache::valid()` 仍要求 16 位十六进制 `account_key`，因此 `cache-opencode.json` 的校验差异（`Cache::valid_for(platform)`）仍是 P3 待办，见第 4 节。
+- `codex::now()` 被 `worker`/`tray` 复用，属位置耦合；P3 前可移至公共模块（无行为影响）。
+- 多平台端到端故障隔离只能由 P3 的真实双平台运行或扩展脚本实证，当前由接口契约 + 单测 + 单平台真机脚本保证。

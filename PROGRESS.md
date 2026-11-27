@@ -7,14 +7,14 @@
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | P0 | 项目审查、规范检查、基线冻结 | 已完成（2026-11-26） |
-| P1 | 需求文档、技术调研、架构设计 | 已完成，待用户批准 P2（2026-11-27） |
-| P2 | Provider 架构改造、Codex 迁移与行为等价验证 | 未开始 |
+| P1 | 需求文档、技术调研、架构设计 | 已完成（2026-11-27） |
+| P2 | Provider 架构改造、Codex 迁移与行为等价验证 | 已完成，待用户批准 P3（2026-11-27） |
 | P3 | OpenCode Go 接入、多平台状态栏改造 | 未开始 |
 | P4 | 综合测试、性能优化、实机验收及打包 | 未开始 |
 
 ## 当前阶段
 
-P1 已完成：新建 `PRD.md`（需求与验收标准）与 `ARCHITECTURE.md`（现状架构、目标架构、Provider 接口、数据模型、测试策略、扩展方式、调研结论）；本文件改为 P0–P4 阶段。本轮未改业务代码与交付物。
+P2 已完成：Provider 抽象与 Codex 迁移落地，Codex 行为逐项等价（实现记录见 `ARCHITECTURE.md` 第 13 节）；`dist\` 交付物未替换，等你批准 P3。
 
 ## 已完成并已验证
 
@@ -29,6 +29,8 @@ P1 已完成：新建 `PRD.md`（需求与验收标准）与 `ARCHITECTURE.md`�
 - 2026-11-26 迁移后复核：`cargo build --release` 无需重新编译，`dist` 与当前源码一致，实测 SHA-256 与 `dist\SHA256SUMS.txt` 一致
 - 2026-11-26 迁移后复核：`tools\test-rpc.ps1` 13/13、`test-tray.ps1`（未重启 Explorer）、`test-recovery.ps1`、`test-interaction.ps1` 通过；`test-rpc.ps1` 已补 `exit 0`，脚本退出码恢复为 0
 - 2026-11-26 旧目录 `C:\Users\wy\Documents\ChatGPT\codex-token状态栏` 重命名为 `codex-token状态栏-已归档-20261126`（可逆归档，未删除；其 `.git` 无任何提交）
+- 2026-11-27 P2 完成：新增 `src/provider.rs`（`QuotaSnapshot` 窗口集合、`ErrorKind`/`ProviderError`、`Provider` trait、双向 `From`）；`CodexProvider` 包装既有 RPC；`worker` 改为多 `Slot` 独立调度；`tray` 改用 `window(kind)` 查找；`usage.rs`/`storage.rs`/`startup.rs`/`icon.rs` 未改动
+- 2026-11-27 P2 验证：`cargo test` 26 项（原 17 + 新增 9）、Clippy 无警告、Release 构建通过；`test-rpc` 13/13、`test-tray`、`test-recovery`、`test-interaction` 全通过；`--probe` 键集不变；`cache.json` 未迁移且旧文件可读
 - 2026-10-12 额度故障诊断修复：401/403/429、网络超时、代理失败、格式异常、未知错误脱敏、Retry-After、认证退避、缓存时间前置，17 项测试与隔离注册表测试通过；本地 RPC 13 种场景通过
 - 2026-10-12 隔离恢复测试通过：失败后至少等待 60 秒，恢复后缓存更新并记录 `quota_recovered`
 - 真实 CLI `0.162.0-alpha.17.2` 探针通过，缓存更新为实际额度
@@ -52,13 +54,13 @@ P1 已完成：新建 `PRD.md`（需求与验收标准）与 `ARCHITECTURE.md`�
 - 瞬时 CPU 峰值
 - 修复版未重新做资源采样，`PERFORMANCE.md` 中的旧哈希与数值不适用于当前交付物
 - 迁移后实例由无代理变量的 shell 启动（日志 `proxy_variables=none`），真实查询仍成功；从带用户级 `HTTP_PROXY`/`HTTPS_PROXY` 的环境启动未单独验证
+- 多平台故障隔离的端到端行为：P2 只有单 Provider，隔离能力由接口契约与 `worker::tests` 单测保证，未经双平台真实运行验证
 
 ## 待办
 
-1. P2：引入 Provider 抽象层，Codex 迁移并逐项做行为等价验证（清单见 `ARCHITECTURE.md` 第 9 节）
-2. P3：OpenCode Go 接入（WinHTTP 客户端 + 响应解析 + 双平台状态栏）
-3. P4：真机验收（Win10、DPI/主题、睡眠唤醒、断网恢复、登录自启动）、`measure.ps1` 资源采样、打包与文档同步
-4. 开工前需用户确认：HTTPS 客户端方案、凭据来源、是否启用双托盘图标
+1. P3：OpenCode Go 接入（WinHTTP 客户端 + 响应解析 + 双平台状态栏 + `Cache::valid_for(platform)`）
+2. P4：真机验收（Win10、DPI/主题、睡眠唤醒、断网恢复、登录自启动）、`measure.ps1` 资源采样、打包与文档同步
+3. P3 开工前需用户确认：OpenCode 响应结构的实测方式（需用户自己的 key）、凭据来源、是否启用双托盘图标
 
 ## 已知问题与风险
 
@@ -70,6 +72,9 @@ P1 已完成：新建 `PRD.md`（需求与验收标准）与 `ARCHITECTURE.md`�
 - `PERFORMANCE.md` 未随迁移与实例切换重新采样
 - P1 待确认决策（`ARCHITECTURE.md` 第 11 节）：OpenCode 响应结构待实测、WinHTTP 与 ureq 取舍、凭据来源（环境变量/DPAPI）、单图标与双图标、WinHTTP 代理口径、双平台 Tooltip 取舍
 - OpenCode Go 额度响应字段目前只有第三方实现 CodexBar 的文档，以及「端点存在（未认证返回 401）」的公开证据；官方仅文档化 CSV 用量导出，P3 开工前必须用真实 key 实测一次
+- P2 reviewer 核对结论：403 退避 300 秒与基线 `error.contains("HTTP 403")` 一致；401 只清内存、不删磁盘缓存，与基线一致；退出日志行集与基线一致
+- `test-interaction.ps1` 的 `PendingRpcShutdownMs` 单次出现 118 ms，随后复跑为 7 ms，判定为测量噪声；若再次复现需单独排查
+- `codex::now()` 仍被 `worker`/`tray` 复用，属模块位置耦合（无行为影响），P3 前可移到公共模块
 
 ## 最近一次验证命令
 
@@ -80,4 +85,4 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-结果（P1，2026-11-27）：本轮为纯文档变更，`src\`、`Cargo.toml`、`Cargo.lock`、`dist\` 均未改动；按标准流程复核 `cargo test`（17 项通过）、`cargo clippy --all-targets -- -D warnings`（exit 0）、`cargo build --release` 通过；`dist\codex-taskbar.exe` 哈希仍为 `FF7FE0A8…FD6B`，与 `dist\SHA256SUMS.txt` 一致。历史完整结果见上一条与 `VALIDATION.md`。
+结果（P2，2026-11-27）：`cargo test` 26 项通过；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过；`tools\test-rpc.ps1` 13/13（退出码 0）、`test-tray.ps1`（注册与单实例，未重启 Explorer）、`test-recovery.ps1`（60 秒退避后自动恢复）、`test-interaction.ps1`（菜单、左键刷新、60 秒调度、查询中退出 7 ms）全部通过；`--probe` 输出键集与改造前一致。`dist\codex-taskbar.exe` 未被替换，哈希仍为 `FF7FE0A8…FD6B`。

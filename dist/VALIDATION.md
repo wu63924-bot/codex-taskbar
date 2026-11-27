@@ -1,5 +1,20 @@
 # V1 验证记录
 
+## 2026-11-27 P2：Provider 架构改造与 Codex 迁移
+
+以下为本机实际执行结果。
+
+- `cargo test` 26 项通过（改造前 17 项，新增 9 项：窗口集合双向转换、缺失≠0%、未知 kind 不落盘、旧 `cache.json` 读入、错误分类全覆盖、退避表、按平台隔离、最小 deadline、成功清零）。
+- `cargo clippy --all-targets -- -D warnings` 通过，无警告；`cargo build --release` 通过。
+- `tools\test-rpc.ps1` 13/13 通过，脚本退出码 0；脚本断言未修改，说明 `--probe` 输出结构与改造前一致。
+- `tools\test-tray.ps1` 托盘注册与单实例 Pass（未执行 Explorer 重启项）。
+- `tools\test-recovery.ps1` 首次失败不立即重试、60 秒退避后自动恢复 Pass。
+- `tools\test-interaction.ps1` 原生菜单、左键刷新、60 秒自动刷新 Pass，查询中退出 7 ms（与改造前一致；中间一次测得 118 ms，复跑回到 7 ms，判定为测量噪声）。
+- `--probe` 键集与改造前完全一致：`fetched_at/five_hour/remaining/reset_count/reset_details/resets_at/weekly`，同一时刻数值一致（5h 98%、Weekly 78%、可用重置机会 2）。
+- 磁盘 `cache.json` 结构未变，改造后的程序能读入改造前写入的文件。
+- `dist\codex-taskbar.exe` 未被替换，SHA-256 仍为 `FF7FE0A8…FD6B`；测试期间停止过运行实例，结束后已恢复原程序运行。
+- 未验证：多平台故障隔离的端到端行为（P2 仅单 Provider，隔离由接口契约与单元测试保证）；Windows 10、DPI/主题视觉、睡眠唤醒、真实断网、登录自启动、2 小时以上运行仍未验证。
+
 ## 2026-11-26 迁移后只读复核
 
 以下为本机实际执行结果，替换此前记录作为当前状态依据。
