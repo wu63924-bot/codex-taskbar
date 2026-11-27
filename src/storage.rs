@@ -9,6 +9,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 #[serde(default)]
 pub struct Settings {
     pub notifications: bool,
+    /// OpenCode Go 平台开关；默认关闭，保持既有行为。
+    pub opencode_enabled: bool,
+    /// 主图标平台 id；空字符串等价于 "codex"。
+    pub main_platform: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Cache {

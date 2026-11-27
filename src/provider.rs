@@ -6,6 +6,7 @@
 //!   因此旧 `cache.json` 可直接读入，未知 kind 不落盘。
 //! - 内部错误处理只用 `ErrorKind`，不依赖用户可见文案。
 use crate::usage::{self, ResetCredit, Snapshot};
+use serde::{Deserialize, Serialize};
 use std::sync::{
     Arc,
     atomic::AtomicBool,
@@ -15,8 +16,8 @@ use std::sync::{
 pub mod window_kind {
     pub const FIVE_HOUR: &str = "five_hour";
     pub const WEEKLY: &str = "weekly";
+    pub const MONTHLY: &str = "monthly";
 }
-
 /// 结构化错误分类。用户要求区分认证失效、网络异常、超时、限频、解析异常与平台内部异常。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -66,14 +67,14 @@ impl std::fmt::Display for ProviderError {
 }
 
 /// 单个额度窗口。条目缺失表示「额度未知」，`remaining == 0.0` 表示真实耗尽。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindow {
     pub kind: String,
     pub remaining: f64,
     pub resets_at: Option<i64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuotaSnapshot {
     pub windows: Vec<QuotaWindow>,
     pub reset_count: Option<u64>,
@@ -164,6 +165,11 @@ pub trait Provider {
     fn on_failure(&mut self, _error: &ProviderError) -> Option<String> {
         None
     }
+
+    /// 读取该平台缓存，返回（快照，账户指纹）；无缓存或校验失败时返回 None。
+    fn load_cache(&mut self, now: u64) -> Option<(QuotaSnapshot, String)>;
+    /// 写入该平台缓存，返回是否成功；调用方负责节流。
+    fn save_cache(&mut self, snapshot: &QuotaSnapshot, account_key: &str) -> bool;
 }
 
 #[cfg(test)]

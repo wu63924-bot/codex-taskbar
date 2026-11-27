@@ -2,7 +2,9 @@
 
 mod codex;
 mod diagnostics;
+mod http;
 mod icon;
+mod opencode;
 mod provider;
 mod startup;
 mod storage;

@@ -2,10 +2,12 @@ use crate::{
     codex,
     icon::{self, Icon},
     provider::{QuotaSnapshot, window_kind},
+    worker::{Views, Worker},
 };
 use std::{
     mem::zeroed,
     ptr::{null, null_mut},
+    sync::{Arc, Mutex},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -26,6 +28,11 @@ const STARTUP: usize = 101;
 const NOTIFICATIONS: usize = 102;
 const ABOUT: usize = 103;
 const EXIT: usize = 104;
+const ENABLE_OPENCODE: usize = 105;
+const MAIN_CODEX: usize = 110;
+const MAIN_OPENCODE: usize = 111;
+/// 通知区域提示文本上限（UTF-16 码元）。
+const TIP_LIMIT: usize = 127;
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
@@ -52,7 +59,11 @@ impl View {
         if self.snapshot.is_some() {
             "--".into()
         } else if let Some(e) = &self.error {
-            if e.contains("登录") || e.contains("未找到") {
+            if e.contains("登录")
+                || e.contains("未找到")
+                || e.contains("未配置")
+                || e.contains("认证失效")
+            {
                 "--".into()
             } else {
                 "!".into()
@@ -61,8 +72,9 @@ impl View {
             "··".into()
         }
     }
-    pub fn tooltip(&self, now: u64) -> String {
-        let mut lines = vec!["Codex Usage".to_string()];
+    /// Tooltip 正文，不含首行标题；单平台与多平台复用同一套行文案。
+    pub fn tooltip_lines(&self, now: u64) -> Vec<String> {
+        let mut lines = Vec::new();
         if let Some(e) = &self.error {
             lines.push(e.clone());
         }
@@ -85,10 +97,7 @@ impl View {
             }
             let five = s.window(window_kind::FIVE_HOUR);
             let weekly = s.window(window_kind::WEEKLY);
-            lines.push(format!(
-                "5小时剩余：{}",
-                percent(five.map(|w| w.remaining))
-            ));
+            lines.push(format!("5小时剩余：{}", percent(five.map(|w| w.remaining))));
             lines.push(format!(
                 "本周剩余：{}",
                 percent(weekly.map(|w| w.remaining))
@@ -101,14 +110,133 @@ impl View {
                 "本周重置：{}",
                 local_time(weekly.and_then(|w| w.resets_at), true)
             ));
+            if let Some(monthly) = s.window(window_kind::MONTHLY) {
+                lines.push(format!("本月剩余：{}", percent(Some(monthly.remaining))));
+                lines.push(format!("本月重置：{}", local_time(monthly.resets_at, true)));
+            }
             if weekly.is_some_and(|w| w.remaining <= 0.0) {
                 lines.push("本周额度已耗尽".into());
             }
         } else if self.error.is_none() {
             lines.push("正在获取额度".into());
         }
-        lines.join("\n")
+        lines
     }
+    /// 单行摘要：多平台时非主平台压缩成一行，避免整体超出提示上限。
+    pub fn summary(&self, now: u64) -> String {
+        if let Some(s) = self.usable(now) {
+            let parts: Vec<String> = [
+                (window_kind::FIVE_HOUR, "5小时"),
+                (window_kind::WEEKLY, "本周"),
+                (window_kind::MONTHLY, "本月"),
+            ]
+            .into_iter()
+            .filter_map(|(kind, label)| {
+                s.window(kind)
+                    .map(|w| format!("{label} {}", percent(Some(w.remaining))))
+            })
+            .collect();
+            if !parts.is_empty() {
+                return parts.join(" · ");
+            }
+            return "额度未提供".into();
+        }
+        if self.snapshot.is_some() {
+            return "缓存已过期".into();
+        }
+        match &self.error {
+            Some(e) => e.clone(),
+            None => "正在获取额度".into(),
+        }
+    }
+}
+
+/// 平台显示名。平台专属文案集中在此处，其余位置不写平台分支。
+fn platform_label(id: &str) -> &str {
+    match id {
+        "codex" => "Codex",
+        "opencode" => "OpenCode Go",
+        other => other,
+    }
+}
+/// 该平台是否提供额度重置机会条目。
+fn supports_reset(id: &str) -> bool {
+    matches!(id, "codex")
+}
+/// 平台 id → 菜单标识。
+fn main_menu_id(id: &str) -> usize {
+    match id {
+        "opencode" => MAIN_OPENCODE,
+        _ => MAIN_CODEX,
+    }
+}
+/// 菜单标识 → 平台 id。
+fn menu_platform(item: usize) -> &'static str {
+    match item {
+        MAIN_OPENCODE => "opencode",
+        _ => "codex",
+    }
+}
+/// 分组标题；默认单平台沿用原有标题，保持界面等价。
+fn menu_title(id: &str, single: bool) -> String {
+    if single && matches!(id, "codex") {
+        return "Codex Usage".into();
+    }
+    platform_label(id).into()
+}
+/// 主平台 id：设置值不可用（平台被禁用）时回退到第一个可用平台。
+fn main_id(views: &Views, configured: &str) -> Option<&'static str> {
+    views
+        .platforms
+        .iter()
+        .find(|platform| platform.id == configured)
+        .or_else(|| views.platforms.first())
+        .map(|platform| platform.id)
+}
+/// 按 UTF-16 码元把多行文本压进提示上限；整行保留或整行丢弃，不做半行截断。
+fn fit(lines: &[String]) -> String {
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut used = 0;
+    for line in lines {
+        let extra = line.encode_utf16().count() + usize::from(!kept.is_empty());
+        if used + extra > TIP_LIMIT {
+            break;
+        }
+        used += extra;
+        kept.push(line);
+    }
+    if kept.is_empty()
+        && let Some(first) = lines.first()
+    {
+        return String::from_utf16_lossy(&first.encode_utf16().take(TIP_LIMIT).collect::<Vec<u16>>());
+    }
+    kept.join("\n")
+}
+/// 组合 Tooltip：单平台与改造前逐字一致；多平台先给每个平台一行摘要，再展开主平台明细，
+/// 这样即使突破提示上限被截断，两个平台的核心数值也总在前面。
+fn views_tooltip(views: &Views, now: u64, configured: &str) -> String {
+    let Some(main) = main_id(views, configured) else {
+        return "Codex Usage".into();
+    };
+    let Some(primary) = views.view(main) else {
+        return "Codex Usage".into();
+    };
+    let mut lines = Vec::with_capacity(views.platforms.len() * 4 + 8);
+    if views.platforms.len() == 1 {
+        lines.push("Codex Usage".to_string());
+        lines.extend(primary.tooltip_lines(now));
+        return fit(&lines);
+    }
+    for platform in &views.platforms {
+        lines.push(format!(
+            "{}：{}",
+            platform_label(platform.id),
+            platform.view.summary(now)
+        ));
+    }
+    lines.push(platform_label(main).to_string());
+    lines.extend(primary.tooltip_lines(now));
+    fit(&lines)
 }
 pub fn percent(value: Option<f64>) -> String {
     value
@@ -143,13 +271,14 @@ pub fn local_time(timestamp: Option<i64>, date: bool) -> String {
     }
 }
 struct State {
-    view: View,
+    views: Views,
     icon: Option<Icon>,
     signature: (String, bool, i32),
     taskbar_created: u32,
     registered: bool,
-    worker: Option<crate::worker::Worker>,
+    worker: Option<Worker>,
     settings: crate::storage::Settings,
+    shared: Arc<Mutex<crate::storage::Settings>>,
     notice_period: Option<i64>,
     notice_mask: u8,
 }
@@ -163,10 +292,12 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
 fn update(hwnd: HWND, state: &mut State) -> Result<(), String> {
     let now = codex::now();
     let size = tray_size(hwnd);
-    let stale = state.view.error.is_some()
-        || state.view.unverified_cache
-        || (state.view.snapshot.is_some() && state.view.usable(now).is_none());
-    let signature = (state.view.text(now), stale, size);
+    let main = state.settings.main_platform.clone();
+    let view = state.views.primary(&main).cloned().unwrap_or_default();
+    let stale = view.error.is_some()
+        || view.unverified_cache
+        || (view.snapshot.is_some() && view.usable(now).is_none());
+    let signature = (view.text(now), stale, size);
     let replacement = if state.icon.is_none() || signature != state.signature {
         Some(icon::render(&signature.0, size, stale)?)
     } else {
@@ -176,7 +307,10 @@ fn update(hwnd: HWND, state: &mut State) -> Result<(), String> {
     d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     d.uCallbackMessage = CALLBACK;
     d.hIcon = replacement.as_ref().or(state.icon.as_ref()).unwrap().0;
-    let tip: Vec<u16> = state.view.tooltip(now).encode_utf16().take(127).collect();
+    let tip: Vec<u16> = views_tooltip(&state.views, now, &main)
+        .encode_utf16()
+        .take(TIP_LIMIT)
+        .collect();
     d.szTip[..tip.len()].copy_from_slice(&tip);
     unsafe {
         if Shell_NotifyIconW(
@@ -232,21 +366,27 @@ fn notification_band(remaining: f64) -> u8 {
     }
 }
 fn notify(hwnd: HWND, state: &mut State) {
-    if !state.settings.notifications || state.view.error.is_some() || state.view.unverified_cache {
+    if !state.settings.notifications {
         return;
     }
-    let Some(window) = state
-        .view
-        .usable(codex::now())
+    let Some(main) = main_id(&state.views, &state.settings.main_platform) else {
+        return;
+    };
+    let Some((period, remaining)) = state
+        .views
+        .view(main)
+        .filter(|view| view.error.is_none() && !view.unverified_cache)
+        .and_then(|view| view.usable(codex::now()))
         .and_then(|s| s.window(window_kind::FIVE_HOUR))
+        .map(|w| (w.resets_at, w.remaining))
     else {
         return;
     };
-    if state.notice_period != window.resets_at {
-        state.notice_period = window.resets_at;
+    if state.notice_period != period {
+        state.notice_period = period;
         state.notice_mask = 0;
     }
-    let band = notification_band(window.remaining);
+    let band = notification_band(remaining);
     if band == 0 {
         state.notice_mask = 0;
         return;
@@ -258,9 +398,9 @@ fn notify(hwnd: HWND, state: &mut State) {
     let mut d = data(hwnd);
     d.uFlags = NIF_INFO;
     d.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
-    let title = wide("Codex 额度提醒");
+    let title = wide(&format!("{} 额度提醒", platform_label(main)));
     d.szInfoTitle[..title.len()].copy_from_slice(&title);
-    let message = wide(&format!("5小时剩余：{}", percent(Some(window.remaining))));
+    let message = wide(&format!("5小时剩余：{}", percent(Some(remaining))));
     d.szInfo[..message.len()].copy_from_slice(&message);
     unsafe {
         Shell_NotifyIconW(NIM_MODIFY, &d);
@@ -271,59 +411,111 @@ unsafe fn append(menu: HMENU, id: usize, text: &str, flags: u32) {
         AppendMenuW(menu, flags, id, wide(text).as_ptr());
     }
 }
+/// 一个平台的额度条目；是否展示重置机会由 `supports_reset` 决定。
+unsafe fn append_platform(menu: HMENU, id: &str, view: &View, now: u64) {
+    unsafe {
+        if let Some(e) = &view.error {
+            append(menu, 0, e, MF_STRING | MF_GRAYED);
+        }
+        if view.unverified_cache {
+            append(menu, 0, "上次运行缓存，账户待核实", MF_STRING | MF_GRAYED);
+        }
+        if view.snapshot.is_some() && view.usable(now).is_none() {
+            append(menu, 0, "数据已过期，以下为最后已知值", MF_STRING | MF_GRAYED);
+        }
+        let Some(s) = &view.snapshot else {
+            return;
+        };
+        append(
+            menu,
+            0,
+            &format!(
+                "5小时剩余：{}",
+                percent(s.window(window_kind::FIVE_HOUR).map(|w| w.remaining))
+            ),
+            MF_STRING | MF_GRAYED,
+        );
+        append(
+            menu,
+            0,
+            &format!(
+                "本周剩余：{}",
+                percent(s.window(window_kind::WEEKLY).map(|w| w.remaining))
+            ),
+            MF_STRING | MF_GRAYED,
+        );
+        if let Some(monthly) = s.window(window_kind::MONTHLY) {
+            append(
+                menu,
+                0,
+                &format!("本月剩余：{}", percent(Some(monthly.remaining))),
+                MF_STRING | MF_GRAYED,
+            );
+        }
+        if !supports_reset(id) {
+            return;
+        }
+        append(
+            menu,
+            0,
+            &format!(
+                "可用重置机会：{}",
+                s.reset_count
+                    .map(|n| n.to_string())
+                    .unwrap_or("未知".into())
+            ),
+            MF_STRING | MF_GRAYED,
+        );
+        for c in &s.reset_details {
+            append(
+                menu,
+                0,
+                &format!("重置机会到期：{}", local_time(c.expires_at, true)),
+                MF_STRING | MF_GRAYED,
+            );
+        }
+    }
+}
+/// 保存设置并同步后台调度状态；平台组合变化后清空通知状态，避免误报额度恢复。
+unsafe fn save_settings(hwnd: HWND, state: &mut State, next: crate::storage::Settings) -> bool {
+    unsafe {
+        match crate::storage::save("settings.json", &next) {
+            Ok(()) => {
+                *state.shared.lock().unwrap() = next.clone();
+                state.settings = next;
+                state.notice_period = None;
+                state.notice_mask = 0;
+                true
+            }
+            Err(e) => {
+                MessageBoxW(
+                    hwnd,
+                    wide(&e).as_ptr(),
+                    wide("Codex Taskbar").as_ptr(),
+                    MB_OK | MB_ICONERROR,
+                );
+                false
+            }
+        }
+    }
+}
 unsafe fn menu(hwnd: HWND, pointer: *mut State) {
     unsafe {
         let m = CreatePopupMenu();
         {
             let state = &*pointer;
-            append(m, 0, "Codex Usage", MF_STRING | MF_GRAYED);
-            if let Some(e) = &state.view.error {
-                append(m, 0, e, MF_STRING | MF_GRAYED);
+            let now = codex::now();
+            let single = state.views.platforms.len() <= 1;
+            let main = main_id(&state.views, &state.settings.main_platform);
+            if state.views.platforms.is_empty() {
+                append(m, 0, "Codex Usage", MF_STRING | MF_GRAYED);
             }
-            if state.view.unverified_cache {
-                append(m, 0, "上次运行缓存，账户待核实", MF_STRING | MF_GRAYED);
-            }
-            if state.view.snapshot.is_some() && state.view.usable(codex::now()).is_none() {
-                append(m, 0, "数据已过期，以下为最后已知值", MF_STRING | MF_GRAYED);
-            }
-            if let Some(s) = &state.view.snapshot {
-                append(
-                    m,
-                    0,
-                    &format!(
-                        "5小时剩余：{}",
-                        percent(s.window(window_kind::FIVE_HOUR).map(|w| w.remaining))
-                    ),
-                    MF_STRING | MF_GRAYED,
-                );
-                append(
-                    m,
-                    0,
-                    &format!(
-                        "本周剩余：{}",
-                        percent(s.window(window_kind::WEEKLY).map(|w| w.remaining))
-                    ),
-                    MF_STRING | MF_GRAYED,
-                );
-                append(
-                    m,
-                    0,
-                    &format!(
-                        "可用重置机会：{}",
-                        s.reset_count
-                            .map(|n| n.to_string())
-                            .unwrap_or("未知".into())
-                    ),
-                    MF_STRING | MF_GRAYED,
-                );
-                for c in &s.reset_details {
-                    append(
-                        m,
-                        0,
-                        &format!("重置机会到期：{}", local_time(c.expires_at, true)),
-                        MF_STRING | MF_GRAYED,
-                    );
+            for (index, platform) in state.views.platforms.iter().enumerate() {
+                if index > 0 {
+                    append(m, 0, "", MF_SEPARATOR);
                 }
+                append(m, 0, &menu_title(platform.id, single), MF_STRING | MF_GRAYED);
+                append_platform(m, platform.id, &platform.view, now);
             }
             append(m, 0, "", MF_SEPARATOR);
             append(m, REFRESH, "立即刷新", MF_STRING);
@@ -338,6 +530,32 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
                         0
                     },
             );
+            append(
+                m,
+                ENABLE_OPENCODE,
+                "启用 OpenCode Go",
+                MF_STRING
+                    | if state.settings.opencode_enabled {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+            );
+            let p = CreatePopupMenu();
+            for platform in &state.views.platforms {
+                append(
+                    p,
+                    main_menu_id(platform.id),
+                    platform_label(platform.id),
+                    MF_STRING
+                        | if main == Some(platform.id) {
+                            MF_CHECKED
+                        } else {
+                            0
+                        },
+                );
+            }
+            append(m, p as usize, "主图标平台", MF_POPUP);
             let n = CreatePopupMenu();
             append(
                 n,
@@ -389,15 +607,35 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
             NOTIFICATIONS => {
                 let mut next = state.settings.clone();
                 next.notifications = !next.notifications;
-                match crate::storage::save("settings.json", &next) {
-                    Ok(()) => state.settings = next,
-                    Err(e) => {
-                        MessageBoxW(
-                            hwnd,
-                            wide(&e).as_ptr(),
-                            wide("Codex Taskbar").as_ptr(),
-                            MB_OK | MB_ICONERROR,
-                        );
+                save_settings(hwnd, state, next);
+            }
+            ENABLE_OPENCODE => {
+                let mut next = state.settings.clone();
+                if !next.opencode_enabled && crate::opencode::api_key().is_none() {
+                    MessageBoxW(
+                        hwnd,
+                        wide("未检测到环境变量 OPENCODE_API_KEY，无法启用 OpenCode Go").as_ptr(),
+                        wide("Codex Taskbar").as_ptr(),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                } else {
+                    next.opencode_enabled = !next.opencode_enabled;
+                    if save_settings(hwnd, state, next) {
+                        if let Some(w) = &state.worker {
+                            w.control.refresh();
+                        }
+                        let _ = update(hwnd, state);
+                    }
+                }
+            }
+            MAIN_CODEX | MAIN_OPENCODE => {
+                let target = menu_platform(selected);
+                if state.settings.main_platform != target {
+                    let mut next = state.settings.clone();
+                    next.main_platform = target.to_string();
+                    if save_settings(hwnd, state, next) {
+                        state.icon = None;
+                        let _ = update(hwnd, state);
                     }
                 }
             }
@@ -440,7 +678,7 @@ unsafe extern "system" fn procedure(
         match message {
             UPDATE => {
                 if let Some(w) = &state.worker {
-                    state.view = w.control.view.lock().unwrap().clone();
+                    state.views = w.control.views.lock().unwrap().clone();
                 }
                 let _ = update(hwnd, state);
                 notify(hwnd, state);
@@ -524,14 +762,18 @@ pub fn run(smoke: bool) -> Result<(), String> {
         if hwnd.is_null() {
             return Err("托盘窗口创建失败".into());
         }
+        let settings: crate::storage::Settings =
+            crate::storage::load("settings.json").unwrap_or_default();
+        let shared = Arc::new(Mutex::new(settings.clone()));
         let mut state = Box::new(State {
-            view: View::default(),
+            views: Views::default(),
             icon: None,
             signature: (String::new(), false, 0),
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             registered: false,
             worker: None,
-            settings: crate::storage::load("settings.json").unwrap_or_default(),
+            settings,
+            shared: shared.clone(),
             notice_period: None,
             notice_mask: 0,
         });
@@ -543,7 +785,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
         if smoke {
             SetTimer(hwnd, 1, 300, None);
         } else {
-            state.worker = Some(crate::worker::Worker::start(hwnd as usize)?);
+            state.worker = Some(Worker::start(hwnd as usize, shared)?);
             SetTimer(hwnd, 2, 60000, None);
         }
         if std::env::args().any(|a| a == "--monitor-smoke") {
@@ -569,34 +811,88 @@ pub fn run(smoke: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::QuotaWindow;
+
+    fn snapshot(windows: &[(&str, f64, Option<i64>)]) -> QuotaSnapshot {
+        QuotaSnapshot {
+            windows: windows
+                .iter()
+                .map(|(kind, remaining, resets_at)| QuotaWindow {
+                    kind: (*kind).into(),
+                    remaining: *remaining,
+                    resets_at: *resets_at,
+                })
+                .collect(),
+            reset_count: None,
+            reset_details: vec![],
+            fetched_at: 100,
+        }
+    }
+
+    fn ok(snapshot: QuotaSnapshot) -> View {
+        View {
+            snapshot: Some(snapshot),
+            error: None,
+            unverified_cache: false,
+        }
+    }
+
+    fn views(platforms: Vec<(&'static str, View)>) -> Views {
+        Views {
+            platforms: platforms
+                .into_iter()
+                .map(|(id, view)| crate::worker::PlatformView { id, view })
+                .collect(),
+        }
+    }
+
+    fn codex_view(used: i64, fetched_at: u64) -> View {
+        View {
+            snapshot: Some(crate::provider::QuotaSnapshot::from(
+                crate::usage::parse(
+                    &serde_json::json!({
+                        "rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":used}}
+                    }),
+                    fetched_at,
+                )
+                .unwrap(),
+            )),
+            error: None,
+            unverified_cache: false,
+        }
+    }
+
     #[test]
     fn stale_cache_does_not_appear_fresh() {
-        let s=crate::provider::QuotaSnapshot::from(crate::usage::parse(&serde_json::json!({"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":27}}}),100).unwrap());
-        let v = View {
-            snapshot: Some(s),
-            error: Some("更新失败".into()),
-            unverified_cache: false,
-        };
+        let mut v = codex_view(27, 100);
+        v.error = Some("更新失败".into());
         assert_eq!(v.text(101), "73");
-        assert!(v.tooltip(101).contains("缓存"));
+        assert!(views_tooltip(&views(vec![("codex", v.clone())]), 101, "codex").contains("缓存"));
         assert_eq!(v.text(1901), "--");
-        assert!(v.tooltip(1901).contains("过期"));
+        assert!(views_tooltip(&views(vec![("codex", v)]), 1901, "codex").contains("过期"));
     }
+
     #[test]
     fn notification_thresholds() {
         assert_eq!(notification_band(21.0), 0);
         assert_eq!(notification_band(20.0), 1);
         assert_eq!(notification_band(10.0), 3);
     }
+
     #[test]
     fn cached_tooltip_fits_native_limit() {
-        let s=crate::provider::QuotaSnapshot::from(crate::usage::parse(&serde_json::json!({"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":27,"resetsAt":1790931230},"secondary":{"windowDurationMins":10080,"usedPercent":39,"resetsAt":1791064657}}}),1790922863).unwrap());
         let v = View {
-            snapshot: Some(s),
+            snapshot: Some(crate::provider::QuotaSnapshot::from(
+                crate::usage::parse(
+                    &serde_json::json!({"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":27,"resetsAt":1790931230},"secondary":{"windowDurationMins":10080,"usedPercent":39,"resetsAt":1791064657}}}),
+                    1790922863,
+                )
+                .unwrap(),
+            )),
             error: Some("认证失效（HTTP 401），请在 Codex 重新登录".into()),
             unverified_cache: true,
         };
-        let tip = v.tooltip(1790924764);
+        let tip = views_tooltip(&views(vec![("codex", v)]), 1790924764, "codex");
         assert!(tip.lines().nth(2).unwrap().starts_with("缓存更新："));
         // Cache time must survive native truncation even when an error is present.
         let visible = String::from_utf16_lossy(&tip.encode_utf16().take(127).collect::<Vec<_>>());
@@ -606,5 +902,83 @@ mod tests {
             "Tooltip exceeds native limit: {}",
             tip.encode_utf16().count()
         );
+    }
+
+    #[test]
+    fn single_platform_tooltip_keeps_original_title() {
+        let view = ok(snapshot(&[
+            (window_kind::FIVE_HOUR, 98.0, Some(1795748415)),
+            (window_kind::WEEKLY, 78.0, Some(1796214972)),
+        ]));
+        let tip = views_tooltip(&views(vec![("codex", view)]), 101, "codex");
+        assert!(tip.starts_with("Codex Usage\n"));
+        assert!(tip.contains("5小时剩余：98%"));
+        assert!(tip.contains("本周剩余：78%"));
+        assert!(!tip.contains("本月剩余"));
+    }
+
+    #[test]
+    fn two_platform_tooltip_shows_both_summaries_first() {
+        let codex = ok(snapshot(&[
+            (window_kind::FIVE_HOUR, 98.0, None),
+            (window_kind::WEEKLY, 78.0, None),
+        ]));
+        let opencode = ok(snapshot(&[
+            (window_kind::FIVE_HOUR, 85.0, None),
+            (window_kind::WEEKLY, 62.0, None),
+            (window_kind::MONTHLY, 91.0, None),
+        ]));
+        let all = views(vec![("codex", codex), ("opencode", opencode)]);
+        let tip = views_tooltip(&all, 101, "codex");
+        let lines: Vec<&str> = tip.lines().collect();
+        assert_eq!(lines[0], "Codex：5小时 98% · 本周 78%");
+        assert_eq!(lines[1], "OpenCode Go：5小时 85% · 本周 62% · 本月 91%");
+        assert_eq!(lines[2], "Codex");
+        // 主平台切到 OpenCode Go 后摘要顺序不变，明细层跟随主平台。
+        let switched = views_tooltip(&all, 101, "opencode");
+        let lines: Vec<&str> = switched.lines().collect();
+        assert_eq!(lines[0], "Codex：5小时 98% · 本周 78%");
+        assert!(lines.contains(&"OpenCode Go"));
+        assert!(switched.contains("本月剩余：91%"));
+        assert!(switched.encode_utf16().count() <= TIP_LIMIT);
+    }
+
+    #[test]
+    fn main_platform_falls_back_when_disabled() {
+        let all = views(vec![("codex", codex_view(10, 100))]);
+        assert_eq!(main_id(&all, "opencode"), Some("codex"));
+        assert_eq!(main_id(&all, "codex"), Some("codex"));
+        assert_eq!(main_id(&Views::default(), "codex"), None);
+        let only = views(vec![(
+            "opencode",
+            ok(snapshot(&[(window_kind::FIVE_HOUR, 85.0, None)])),
+        )]);
+        assert!(views_tooltip(&only, 101, "opencode").starts_with("Codex Usage\n"));
+        assert_eq!(
+            only.primary("opencode").map(|v| v.text(101)),
+            Some("85".into())
+        );
+    }
+
+    #[test]
+    fn platform_labels_and_titles_are_stable() {
+        assert_eq!(platform_label("codex"), "Codex");
+        assert_eq!(platform_label("opencode"), "OpenCode Go");
+        assert_eq!(menu_title("codex", true), "Codex Usage");
+        assert_eq!(menu_title("codex", false), "Codex");
+        assert_eq!(menu_title("opencode", true), "OpenCode Go");
+        assert!(supports_reset("codex"));
+        assert!(!supports_reset("opencode"));
+    }
+
+    #[test]
+    fn unknown_platform_errors_do_not_show_numbers() {
+        let view = View {
+            snapshot: None,
+            error: Some("未配置 OPENCODE_API_KEY".into()),
+            unverified_cache: false,
+        };
+        assert_eq!(view.text(101), "--");
+        assert_eq!(view.summary(101), "未配置 OPENCODE_API_KEY");
     }
 }

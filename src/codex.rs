@@ -476,6 +476,22 @@ impl Provider for CodexProvider {
         self.server = None;
         current
     }
+
+    fn load_cache(&mut self, now: u64) -> Option<(QuotaSnapshot, String)> {
+        let cache = storage::load::<crate::storage::Cache>("cache.json").filter(|c| c.valid(now))?;
+        Some((QuotaSnapshot::from(cache.snapshot), cache.account_key))
+    }
+
+    fn save_cache(&mut self, snapshot: &QuotaSnapshot, account_key: &str) -> bool {
+        storage::save(
+            "cache.json",
+            &crate::storage::Cache {
+                snapshot: usage::Snapshot::from(snapshot),
+                account_key: account_key.to_string(),
+            },
+        )
+        .is_ok()
+    }
 }
 
 #[cfg(test)]

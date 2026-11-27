@@ -1,10 +1,11 @@
 use crate::{
     codex::{self, CodexProvider},
     diagnostics,
-    provider::{ErrorKind, FetchCtx, Provider, ProviderError, QuotaSnapshot},
-    storage::{self, Cache},
+    http,
+    opencode::OpencodeProvider,
+    provider::{ErrorKind, FetchCtx, Provider, ProviderError},
+    storage::{self, Settings},
     tray::{UPDATE, View},
-    usage::Snapshot,
 };
 use std::{
     sync::{
@@ -20,11 +21,37 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::PostMessageW,
 };
 
+/// 一个平台在界面上的投影；`id` 用于主平台选择与菜单分组，文案由 tray 决定。
+#[derive(Clone)]
+pub struct PlatformView {
+    pub id: &'static str,
+    pub view: View,
+}
+
+#[derive(Clone, Default)]
+pub struct Views {
+    pub platforms: Vec<PlatformView>,
+}
+
+impl Views {
+    pub fn view(&self, id: &str) -> Option<&View> {
+        self.platforms
+            .iter()
+            .find(|platform| platform.id == id)
+            .map(|platform| &platform.view)
+    }
+    pub fn primary(&self, id: &str) -> Option<&View> {
+        self.view(id)
+            .or_else(|| self.platforms.first().map(|platform| &platform.view))
+    }
+}
+
 pub struct Control {
     event: usize,
     stop: Arc<AtomicBool>,
     refresh: AtomicBool,
-    pub view: Mutex<View>,
+    settings: Arc<Mutex<Settings>>,
+    pub views: Mutex<Views>,
 }
 impl Control {
     pub fn refresh(&self) {
@@ -33,8 +60,8 @@ impl Control {
             SetEvent(self.event as HANDLE);
         }
     }
-    fn publish(&self, hwnd: usize, view: View) {
-        *self.view.lock().unwrap() = view;
+    fn publish(&self, hwnd: usize, views: Views) {
+        *self.views.lock().unwrap() = views;
         unsafe {
             PostMessageW(hwnd as _, UPDATE, 0, 0);
         }
@@ -45,7 +72,7 @@ pub struct Worker {
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Worker {
-    pub fn start(hwnd: usize) -> Result<Self, String> {
+    pub fn start(hwnd: usize, settings: Arc<Mutex<Settings>>) -> Result<Self, String> {
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event.is_null() {
             return Err("后台事件创建失败".into());
@@ -54,7 +81,8 @@ impl Worker {
             event: event as usize,
             stop: Arc::new(AtomicBool::new(false)),
             refresh: AtomicBool::new(false),
-            view: Mutex::new(View::default()),
+            settings,
+            views: Mutex::new(Views::default()),
         });
         let c = control.clone();
         let thread = thread::spawn(move || run(c, hwnd));
@@ -79,9 +107,23 @@ impl Drop for Worker {
     }
 }
 
+/// 平台是否参与调度的判定来源，避免 worker 出现平台专属分支。
+#[derive(Clone, Copy)]
+enum Activation {
+    Always,
+    Setting(fn(&Settings) -> bool),
+}
+
+fn opencode_enabled(settings: &Settings) -> bool {
+    settings.opencode_enabled
+}
+
 /// 每个平台独立的调度状态：失败、退避与视图互不影响。
 struct Slot {
+    id: &'static str,
     provider: Box<dyn Provider>,
+    activation: Activation,
+    active: bool,
     view: View,
     account: Option<String>,
     failures: usize,
@@ -89,6 +131,15 @@ struct Slot {
     last_query: Instant,
     last_saved: Instant,
     previous_error: Option<ProviderError>,
+}
+
+impl Slot {
+    fn is_active(&self, settings: &Settings) -> bool {
+        match self.activation {
+            Activation::Always => true,
+            Activation::Setting(check) => check(settings),
+        }
+    }
 }
 
 /// 成功后的调度：60 秒后再查，失败计数清零。
@@ -105,32 +156,77 @@ fn schedule_failure(slot: &mut Slot, error: &ProviderError, now: Instant) -> u64
     delay
 }
 
-/// 下一轮唤醒时刻取所有平台中最早的截止时间；某平台退避不会拖住其他平台。
-fn next_deadline(slots: &[Slot]) -> Instant {
-    slots
-        .iter()
-        .map(|slot| slot.deadline)
-        .min()
-        .unwrap_or_else(Instant::now)
+/// 是否到点查询；禁用平台永不到点。
+fn should_fetch(slot: &Slot, now: Instant) -> bool {
+    slot.active && now >= slot.deadline
 }
 
-fn run(c: Arc<Control>, hwnd: usize) {
-    let cache = storage::load::<Cache>("cache.json").filter(|x| x.valid(codex::now()));
-    let cached = cache.as_ref().map(|x| QuotaSnapshot::from(x.snapshot.clone()));
-    let mut slots: Vec<Slot> = vec![Slot {
-        provider: Box::new(CodexProvider::new()),
+/// 下一轮唤醒时刻取所有启用平台中最早的截止时间；无启用平台时返回 None。
+fn next_deadline(slots: &[Slot]) -> Option<Instant> {
+    slots
+        .iter()
+        .filter(|slot| slot.active)
+        .map(|slot| slot.deadline)
+        .min()
+}
+
+fn views_of(slots: &[Slot]) -> Views {
+    Views {
+        platforms: slots
+            .iter()
+            .filter(|slot| slot.active)
+            .map(|slot| PlatformView {
+                id: slot.id,
+                view: slot.view.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// 构造平台槽：先读该平台自己的缓存，供首个查询完成前展示。
+fn new_slot(
+    id: &'static str,
+    mut provider: Box<dyn Provider>,
+    activation: Activation,
+    now: u64,
+) -> Slot {
+    let cached = provider.load_cache(now);
+    let snapshot = cached.as_ref().map(|(snapshot, _)| snapshot.clone());
+    Slot {
+        id,
+        provider,
+        activation,
+        active: true,
         view: View {
-            snapshot: cached.clone(),
+            snapshot: snapshot.clone(),
             error: None,
-            unverified_cache: cached.is_some(),
+            unverified_cache: snapshot.is_some(),
         },
-        account: cache.as_ref().map(|x| x.account_key.clone()),
+        account: cached.map(|(_, account)| account),
         failures: 0,
         deadline: Instant::now(),
         last_query: Instant::now() - Duration::from_secs(60),
         last_saved: Instant::now() - Duration::from_secs(60),
         previous_error: None,
-    }];
+    }
+}
+
+fn run(c: Arc<Control>, hwnd: usize) {
+    let now = codex::now();
+    let mut slots: Vec<Slot> = vec![
+        new_slot(
+            "codex",
+            Box::new(CodexProvider::new()),
+            Activation::Always,
+            now,
+        ),
+        new_slot(
+            "opencode",
+            Box::new(OpencodeProvider::new()),
+            Activation::Setting(opencode_enabled),
+            now,
+        ),
+    ];
     let ctx = FetchCtx {
         wake: Some(c.event),
         stop: c.stop.clone(),
@@ -138,23 +234,37 @@ fn run(c: Arc<Control>, hwnd: usize) {
     let smoke = std::env::args().any(|a| a == "--monitor-smoke");
     storage::log("monitor_started");
     storage::log(&diagnostics::proxy_summary());
+    storage::log(&format!("proxy_source={}", http::proxy_source()));
     while !c.stop.load(Ordering::Acquire) {
         if c.refresh.swap(false, Ordering::AcqRel) {
             let now = Instant::now();
             for slot in slots.iter_mut() {
-                slot.deadline = now;
+                if slot.active {
+                    slot.deadline = now;
+                }
             }
         }
+        let settings = c.settings.lock().unwrap().clone();
         let now = Instant::now();
         for slot in slots.iter_mut() {
-            if now < slot.deadline {
+            let active = slot.is_active(&settings);
+            if active && !slot.active {
+                // 刚启用：立即查询，清零失败计数。
+                slot.deadline = now;
+                slot.failures = 0;
+            }
+            slot.active = active;
+            if !should_fetch(slot, now) {
                 continue;
             }
             slot.last_query = Instant::now();
             match slot.provider.fetch(&ctx) {
                 Ok(output) => {
                     if smoke {
-                        storage::log(&format!("test_sample fetched_at={}", output.snapshot.fetched_at));
+                        storage::log(&format!(
+                            "test_sample id={} fetched_at={}",
+                            slot.id, output.snapshot.fetched_at
+                        ));
                     }
                     slot.view = View {
                         snapshot: Some(output.snapshot.clone()),
@@ -166,18 +276,11 @@ fn run(c: Arc<Control>, hwnd: usize) {
                     }
                     if slot.last_saved.elapsed() >= Duration::from_secs(60)
                         && let Some(key) = slot.account.clone()
+                        && !slot.provider.save_cache(&output.snapshot, &key)
                     {
-                        if storage::save(
-                            "cache.json",
-                            &Cache {
-                                snapshot: Snapshot::from(&output.snapshot),
-                                account_key: key,
-                            },
-                        )
-                        .is_err()
-                        {
-                            storage::log("cache_write_failed");
-                        }
+                        storage::log("cache_write_failed");
+                    }
+                    if slot.last_saved.elapsed() >= Duration::from_secs(60) {
                         slot.last_saved = Instant::now();
                     }
                     if slot.previous_error.take().is_some() {
@@ -210,19 +313,23 @@ fn run(c: Arc<Control>, hwnd: usize) {
                     ));
                 }
             }
-            c.publish(hwnd, slot.view.clone());
         }
+        c.publish(hwnd, views_of(&slots));
         if c.stop.load(Ordering::Acquire) {
             break;
         }
         let millis = next_deadline(&slots)
-            .saturating_duration_since(Instant::now())
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_secs(60))
             .as_millis()
             .min(u32::MAX as u128 - 1) as u32;
         unsafe {
             WaitForSingleObject(c.event as HANDLE, millis);
         }
         for slot in slots.iter_mut() {
+            if !slot.active {
+                continue;
+            }
             match slot.provider.on_wake() {
                 Ok(true) => {
                     slot.deadline = slot.deadline.min(
@@ -234,7 +341,6 @@ fn run(c: Arc<Control>, hwnd: usize) {
                 Err(error) => {
                     let _ = slot.provider.on_failure(&error);
                     slot.view.error = Some(error.message.clone());
-                    c.publish(hwnd, slot.view.clone());
                     let delay = schedule_failure(slot, &error, Instant::now());
                     storage::log(&format!(
                         "retry_scheduled failures={} delay_seconds={delay} next_at={}",
@@ -245,6 +351,7 @@ fn run(c: Arc<Control>, hwnd: usize) {
             }
         }
     }
+    c.publish(hwnd, views_of(&slots));
     drop(slots);
     storage::log("monitor_stopped");
 }
@@ -252,20 +359,48 @@ fn run(c: Arc<Control>, hwnd: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::{FetchOutput, QuotaSnapshot};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
-    struct MockProvider;
-    impl Provider for MockProvider {
+    struct Mock {
+        calls: Rc<RefCell<usize>>,
+        result: Result<(), ProviderError>,
+    }
+    impl Provider for Mock {
         fn id(&self) -> &'static str {
             "mock"
         }
-        fn fetch(&mut self, _ctx: &FetchCtx) -> Result<crate::provider::FetchOutput, ProviderError> {
-            Err(ProviderError::from_message(ErrorKind::Internal, "未实现"))
+        fn fetch(&mut self, _ctx: &FetchCtx) -> Result<FetchOutput, ProviderError> {
+            *self.calls.borrow_mut() += 1;
+            self.result.as_ref().map_err(|error| error.clone())?;
+            Ok(FetchOutput {
+                snapshot: QuotaSnapshot {
+                    windows: vec![],
+                    reset_count: None,
+                    reset_details: vec![],
+                    fetched_at: 1,
+                },
+                account_key: Some("0123456789abcdef".into()),
+            })
+        }
+        fn load_cache(&mut self, _now: u64) -> Option<(QuotaSnapshot, String)> {
+            None
+        }
+        fn save_cache(&mut self, _snapshot: &QuotaSnapshot, _account_key: &str) -> bool {
+            true
         }
     }
 
-    fn slot(deadline: Instant) -> Slot {
+    fn slot(id: &'static str, calls: Rc<RefCell<usize>>, deadline: Instant) -> Slot {
         Slot {
-            provider: Box::new(MockProvider),
+            id,
+            provider: Box::new(Mock {
+                calls,
+                result: Ok(()),
+            }),
+            activation: Activation::Always,
+            active: true,
             view: View::default(),
             account: None,
             failures: 0,
@@ -276,12 +411,21 @@ mod tests {
         }
     }
 
+    fn failing_slot(deadline: Instant) -> Slot {
+        let mut state = slot("failing", Rc::new(RefCell::new(0)), deadline);
+        state.provider = Box::new(Mock {
+            calls: Rc::new(RefCell::new(0)),
+            result: Err(ProviderError::from_message(ErrorKind::Timeout, "网络超时")),
+        });
+        state
+    }
+
     #[test]
     fn failure_backoff_is_per_provider() {
         let start = Instant::now();
-        let mut failing = slot(start);
+        let mut failing = failing_slot(start);
         let healthy_deadline = start + Duration::from_secs(60);
-        let healthy = slot(healthy_deadline);
+        let healthy = slot("healthy", Rc::new(RefCell::new(0)), healthy_deadline);
         let error = ProviderError::from_message(ErrorKind::Timeout, "网络超时");
         assert_eq!(schedule_failure(&mut failing, &error, start), 60);
         assert_eq!(schedule_failure(&mut failing, &error, start), 120);
@@ -296,29 +440,100 @@ mod tests {
     #[test]
     fn auth_and_denied_failures_use_long_backoff() {
         let start = Instant::now();
-        let mut slot_state = slot(start);
+        let mut state = slot("mock", Rc::new(RefCell::new(0)), start);
         for kind in [ErrorKind::Auth, ErrorKind::Denied] {
             let error = ProviderError::from_message(kind, "认证失效");
-            assert_eq!(schedule_failure(&mut slot_state, &error, start), 300);
+            assert_eq!(schedule_failure(&mut state, &error, start), 300);
         }
     }
 
     #[test]
-    fn next_deadline_is_the_earliest() {
+    fn next_deadline_is_the_earliest_active() {
         let start = Instant::now();
         let later = start + Duration::from_secs(30);
         let earlier = start + Duration::from_secs(5);
-        assert_eq!(next_deadline(&[slot(later), slot(earlier)]), earlier);
+        let mut disabled = slot("disabled", Rc::new(RefCell::new(0)), start);
+        disabled.active = false;
+        assert_eq!(
+            next_deadline(&[slot("a", Rc::new(RefCell::new(0)), later), slot("b", Rc::new(RefCell::new(0)), earlier), disabled]),
+            Some(earlier)
+        );
     }
 
     #[test]
     fn success_resets_backoff() {
         let start = Instant::now();
-        let mut slot_state = slot(start);
+        let mut state = slot("mock", Rc::new(RefCell::new(0)), start);
         let error = ProviderError::from_message(ErrorKind::Network, "网络连接失败");
-        schedule_failure(&mut slot_state, &error, start);
-        schedule_success(&mut slot_state, start);
-        assert_eq!(slot_state.failures, 0);
-        assert_eq!(slot_state.deadline, start + Duration::from_secs(60));
+        schedule_failure(&mut state, &error, start);
+        schedule_success(&mut state, start);
+        assert_eq!(state.failures, 0);
+        assert_eq!(state.deadline, start + Duration::from_secs(60));
+    }
+
+    #[test]
+    fn disabled_platform_never_fetches() {
+        let start = Instant::now();
+        let mut state = slot("mock", Rc::new(RefCell::new(0)), start);
+        state.active = false;
+        assert!(!should_fetch(&state, start));
+        assert_eq!(next_deadline(&[state]), None);
+    }
+
+    #[test]
+    fn two_platform_failure_isolation() {
+        let start = Instant::now();
+        let calls_a = Rc::new(RefCell::new(0));
+        let calls_b = Rc::new(RefCell::new(0));
+        let mut a = failing_slot(start);
+        a.id = "a";
+        let mut b = slot("b", calls_b.clone(), start);
+        b.deadline = start + Duration::from_secs(60);
+        // A 连续失败 5 次：每次都在自己的退避到点后重试。
+        let error = ProviderError::from_message(ErrorKind::Network, "网络连接失败");
+        let mut now = start;
+        for _ in 0..5 {
+            assert!(should_fetch(&a, now));
+            schedule_failure(&mut a, &error, now);
+            now = a.deadline;
+        }
+        assert_eq!(a.failures, 5);
+        // B 的截止时间、失败计数与查询次数都不受 A 影响。
+        assert!(!should_fetch(&b, start));
+        assert_eq!(*calls_b.borrow(), 0);
+        assert_eq!(b.deadline, start + Duration::from_secs(60));
+        assert_eq!(b.failures, 0);
+        assert_eq!(b.view.snapshot, None);
+        // 到点后才轮到 B，期间 A 的退避已经拉长。
+        assert!(should_fetch(&b, start + Duration::from_secs(60)));
+        assert_eq!(a.deadline, now);
+        // 启用态变化不改变另一个平台的进度。
+        let settings = Settings::default();
+        assert!(b.is_active(&settings));
+        assert_eq!(*calls_a.borrow(), 0);
+    }
+
+    #[test]
+    fn activation_flag_follows_settings() {
+        let start = Instant::now();
+        let mut state = slot("mock", Rc::new(RefCell::new(0)), start);
+        state.activation = Activation::Setting(opencode_enabled);
+        let mut settings = Settings::default();
+        assert!(!state.is_active(&settings));
+        settings.opencode_enabled = true;
+        assert!(state.is_active(&settings));
+    }
+
+    #[test]
+    fn views_only_include_active_platforms() {
+        let start = Instant::now();
+        let mut a = slot("a", Rc::new(RefCell::new(0)), start);
+        let mut b = slot("b", Rc::new(RefCell::new(0)), start);
+        b.active = false;
+        a.view.error = Some("x".into());
+        let views = views_of(&[a, b]);
+        assert_eq!(views.platforms.len(), 1);
+        assert_eq!(views.platforms[0].id, "a");
+        assert_eq!(views.primary("missing").unwrap().error.as_deref(), Some("x"));
     }
 }
