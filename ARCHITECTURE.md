@@ -327,3 +327,91 @@ startup / icon 为叶子模块，不反向依赖
 | 单 worker 串行影响 | OpenCode 阻塞 24 秒期间 Codex 不刷新；阻塞结束后下一轮仍按原 60 秒锚点执行（实测第 60 秒整完成采样），不累积漂移。未重构线程模型 |
 | 新增脚本 | `tools\test-opencode.ps1`：本地黑洞代理（只 accept 不响应）+ 自造无效 key，验证「仅 Codex 时无 OpenCode 请求」「双平台阻塞与独立退避」「阻塞中退出」；不产生外部认证流量 |
 | 安全核查 | FNV-1a 仅作本机缓存归属判定，不参与认证；证书校验保持默认；重定向已禁用；日志只记 `proxy_source`；`NO_PROXY` 仍未实现 |
+
+## 16. P5 任务栏额度浮层（2026-11-27 实现）
+
+### 16.1 方案选型
+
+| 方案 | 结论 | 理由 |
+|---|---|---|
+| `SetParent` 嵌入 `Shell_TrayWnd` | 否决 | 需依赖 Explorer 内部窗口层级；Win11 XAML 任务栏下渲染层级与输入路由不可控，Explorer 重启后子窗口被连带销毁 |
+| DeskBand / AppBar | 否决 | DeskBand 在 Win11 被移除；AppBar 会挤压任务栏布局，与「不遮挡其他元素」目标冲突 |
+| 独立置顶 layered 窗口 | **采用** | 不注入、不 Hook、不改系统文件；失败即隐藏，托盘路径零改动 |
+
+### 16.2 模块与数据流
+
+```
+worker ──PostMessage(UPDATE)──▶ tray::procedure
+                                   ├─ update()            托盘图标（既有路径）
+                                   └─ taskbar_sync()
+                                        ├─ taskbar_data()   Views + Settings → Vec<PlatformData>
+                                        └─ Taskbar::sync()  布局 → 绘制 → SetWindowPos/ShowWindow
+```
+
+`src/taskbar.rs` 分四层，自下而上：
+
+1. **数据接入**：`PlatformData { short, name, windows[{label, remaining, resets_at}], updated_at, stale }`。模块内没有任何平台专属判断；平台名、窗口集合、顺序、隐藏全部由 `tray` 提供。
+2. **布局（纯函数，可单测）**：`cells()` 组装文本单元与额度分级，`place()` 在任务栏空白带内按锚点与偏移定位并夹取边界。
+3. **绘制**：`paint()` 用 GDI 在 32 位 DIB 上绘制文本得到覆盖率，再按 `premultiply/blend` 合成半透明背景与彩色文字，最后 `UpdateLayeredWindow` 整帧提交。
+4. **Win32 窗口**：`Taskbar::attach/sync/hide/destroy` 持有浮层与 tooltip，窗口过程把左键/右键动作 `PostMessage(ACTION)` 回宿主。
+
+### 16.3 任务栏定位
+
+1. `FindWindowW("Shell_TrayWnd")` 取主任务栏；竖排（宽 ≤ 高）直接回退。
+2. 遍历直接子窗口与一层嵌套：`ReBarWindow32`/`Start`/`TrayDummySearchControl` 的右缘作为左禁区，`TrayNotifyWnd` 的左缘作为右禁区，两者之间即空白带。
+3. DPI 用 `GetDpiForMonitor(MDT_EFFECTIVE_DPI)`；进程为 Per-Monitor V2，坐标全部为物理像素，只有「设置值 → 物理值」走 `scale()`。
+4. 实测（Win11 26200，1920×1080，96 DPI）：`ReBarWindow32` 40–348、`TrayNotifyWnd` 1721–1920 → 空白带 348–1721（1373 px）。
+5. 锚点 `left`/`center`/`right` + `offset_px`，结果夹取到空白带内；空白带窄于 `MIN_WIDTH` 时隐藏。
+
+### 16.4 绘制与 alpha
+
+- `UpdateLayeredWindow(ULW_ALPHA)` 一次性更新位置、尺寸与像素，避免 WM_PAINT 闪烁。
+- GDI `DrawTextW`/`TextOutW` **只写 RGB 并清零 alpha 通道**，因此先测每段宽度并把文字画到 DIB 上得到覆盖率，再按 `blend()` 与预乘背景合成；实测若跳过这一步，DWM 把像素当作「alpha=0 但 RGB 非零」处理，出现异色与命中测试穿透。
+- DIB 与字体必须在 `UpdateLayeredWindow` **之后**释放：提前解选会让提交读到空位图，`GetLastError()` 返回 31。
+- `ANTIALIASED_QUALITY` 保证灰度抗锯齿（ClearType 会写入亚像素分量，破坏单通道覆盖率）。
+- 变更签名（文本 + 矩形 + alpha + 调色板哈希）相同且已可见时不重绘；纯位置变化只 `SetWindowPos`。
+
+### 16.5 事件与兜底
+
+| 触发 | 处理 |
+|---|---|
+| worker 发布 `UPDATE` | `taskbar_sync()` |
+| `TaskbarCreated`（Explorer 重启） | 重建托盘图标并 `taskbar_sync()` |
+| `WM_SETTINGCHANGE` / `WM_DISPLAYCHANGE` / `WM_DPICHANGED` | 重算几何、主题与字号 |
+| 定时器 5（5000 ms） | 兜底校验几何、自动隐藏与全屏状态；签名不变则不重绘 |
+| 左键 / 右键浮层 | `PostMessage(ACTION)` → 详情消息框 / 复用托盘菜单 |
+
+隐藏条件：`SHAppBarMessage(ABM_GETSTATE)` 报告自动隐藏且 `Shell_TrayWnd` 不可见；`SHQueryUserNotificationState` 为 `QUNS_BUSY`/全屏/演示；几何识别失败；绘制失败。首次发生写 `taskbar_hidden reason=<固定分类>`，恢复后清零。
+
+### 16.6 回退与安全
+
+- 浮层创建失败：日志 `taskbar_attach_failed fallback=tray`，把设置写回 `tray`。
+- 「仅任务栏」模式下若浮层当前不可见（空间不足、全屏、自动隐藏），仍注册托盘图标作为操作入口；浮层重新可见后才移除图标。
+- 不新增网络请求：`taskbar_data` 只读 `Views`，与托盘共用同一份快照与缓存。
+- 主题：`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme`；读取失败按深色处理。
+
+### 16.7 设置模型（`storage::TaskbarSettings`）
+
+| 字段 | 默认 | 取值与合法化 |
+|---|---|---|
+| `mode` | `tray` | `tray`/`taskbar`/`both`，其余回退 `tray` |
+| `anchor` | `center` | `left`/`center`/`right`，其余回退 `center` |
+| `offset_px` | `0` | 逻辑像素，可为负，最终夹取到空白带 |
+| `font_size` | `12` | 档位 10/12/14/16，其余回退 12 |
+| `colors` | `true` | 关闭后所有数值使用统一前景色 |
+| `text_color` | `auto` | `auto` 或 `#RRGGBB`（非法值按 auto） |
+| `background_alpha` | `96` | 0–200，上限 200 避免完全遮住任务栏 |
+| `gap_px` | `12` | 平台间距（逻辑像素） |
+| `compact` | `false` | 只显示数值 |
+| `countdown` | `true` | 悬停/详情用倒计时代替恢复时刻 |
+| `order` | 空 | 平台顺序；空表示按启用顺序 |
+| `hidden` | 空 | 不在浮层显示的平台 |
+
+整段 `#[serde(default)]`，旧 `settings.json` 缺 `taskbar` 键时保持托盘行为（有单测覆盖）。
+
+### 16.8 已知限制
+
+- 仅绑定主显示器任务栏（`Shell_TrayWnd`）；副屏 `Shell_SecondaryTrayWnd` 未适配。
+- Win10 未实测：定位依赖 `ReBarWindow32`/`TrayNotifyWnd`，Win10 布局与 Win11 不同，当前代码按结构探测而非版本判断，回落托盘。
+- 任务栏自动隐藏动画、全屏应用、睡眠唤醒、五档 DPI 仅实现检测逻辑，未逐一实机验证。
+- 置顶层级依赖 DWM 合成顺序（本机实测浮层稳定位于任务栏之上 30/30 采样）。

@@ -11,10 +11,12 @@
 | P2 | Provider 架构改造、Codex 迁移与行为等价验证 | 已完成，待用户批准 P3（2026-11-27） |
 | P3 | OpenCode Go 接入、多平台状态栏改造 | 代码完成；真实账户验收受阻（2026-11-27） |
 | P4 | 综合测试、性能优化、实机验收及打包 | 未开始 |
+| P5 | 任务栏额度浮层 | 代码完成；Win11 本机已验证，其余环境未验证（2026-11-27） |
 
 ## 当前阶段
+P5 代码完成并在本机 Win11（build 26200）验证：任务栏中段浮层、字号/锚点/简洁模式、颜色分级与回退逻辑均已实测。Windows 10、副屏任务栏、五档 DPI、自动隐藏、全屏、睡眠唤醒、Explorer 重启仍属未验证项，需要实机确认视觉效果。
 
-P3 代码与离线验证已完成。按官方文档核对后修正了 OpenCode 端点与恢复时间解析；本机 `OPENCODE_API_KEY` 已配置但请求返回 401（key 不被接受），真实额度数值与控制台比对仍**未验证**，因此不宣称正式支持 OpenCode Go。
+P3 代码与离线验证已完成；本机 `OPENCODE_API_KEY` 请求返回 401（key 不被接受），真实额度数值与控制台比对仍未**验证**，不宣称正式支持 OpenCode Go。P4 未开始。
 
 ## 已完成并已验证
 
@@ -48,6 +50,11 @@ P3 代码与离线验证已完成。按官方文档核对后修正了 OpenCode �
 - 2026-11-27 P3-V 第二轮：退出修复安全性核查，事件句柄改由 `Drop for Control` 关闭（绑定最后一个 `Arc`），消除 detach 路径句柄泄漏风险；`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 已设置，Codex 子进程回收不受影响。复跑 test-opencode（阻塞中退出 206 ms）与 test-interaction（7 ms）通过
 - 2026-11-27 P3-V 第三轮：按官方文档修正 OpenCode 端点（`/zen/go/v1/usage` → `/inference/go/v1/usage`）、新增 ISO 8601 `resetsAt` 解析与 `rate-limited` 耗尽语义；`percent` 为「已用」的假设被官方证实。真实 key 请求返回 401（key 不被接受），真实额度数值仍未验证。55 项测试、Clippy、release 556,544 字节，五个脚本全部通过
 - 2026-11-27 P3 性能短采样：25 秒隔离目录运行，Working Set 10.52 MiB、Private 1.74 MiB、5 线程、161 句柄（对比 P2 运行实例 9.67 MiB，增幅 <2 MiB 目标内）
+- 2026-11-27 P5：新增 `src/taskbar.rs`（独立置顶 layered 浮层：任务栏空白带定位、预乘 alpha 合成、tooltip、左右键转发、全屏/自动隐藏/几何失败回退）与 `TaskbarSettings`（模式、锚点、偏移、字号、颜色、透明度、间距、简洁模式、倒计时、平台顺序与隐藏）；`tray` 增加「任务栏显示」菜单、5 秒兜底定时器与 `taskbar_sync`；`Cargo.toml` 仅新增 `Win32_UI_Controls` feature
+- 2026-11-27 P5 实测：本机 Win11 26200 浮层稳定显示在任务栏之上（`WindowFromPoint` 30/30 命中自身）；12 号居中 312×22、16 号 388×28、10 号居左 274×19、简洁居右 212×22，坐标均在空白带内
+- 2026-11-27 P5 缺陷修复（均为实测定位）：GDI 文本绘制清零 alpha 导致命中穿透与异色；`DIB` 在 `UpdateLayeredWindow` 之前释放导致提交失败（`GetLastError=31`）；高度与宽度估算不足导致整帧被丢弃
+- 2026-11-27 P5 新增只读探针 `examples\taskbar-probe.rs`（任务栏结构 dump + 浮层可见性/命中验证），不进入交付物
+- 2026-11-27 P5 字号快捷项：`TaskbarSettings::stepped(up)` 在 10/12/14/16 之间逐档移动并保持边界，菜单新增「增大字号」「减小字号」
 详细记录见 `VALIDATION.md`、`PERFORMANCE.md`。
 
 ## 未验证（不能视为通过）
@@ -67,12 +74,16 @@ P3 代码与离线验证已完成。按官方文档核对后修正了 OpenCode �
 - **OpenCode Go 真实账户验收（P3-V 阻塞项）**：`OPENCODE_API_KEY` 的 Process/User/Machine 三作用域均未配置，真实额度字段、百分比方向、恢复时间、月度窗口、官方控制台比对全部未验证
 - OpenCode 账户切换：缓存按 key 指纹隔离，切换后丢弃旧缓存只有单测覆盖，未做真实换 key
 - `NO_PROXY` 未实现：设置了该变量的用户仍会走代理
+- 任务栏浮层：Windows 10 实机、副屏任务栏（`Shell_SecondaryTrayWnd`）、五档 DPI、深浅主题切换、任务栏自动隐藏、全屏应用、睡眠唤醒后重定位、Explorer 重启后重建均未实机验证
+- 任务栏浮层悬停 Tooltip 与左键详情框的真实视觉未验收（已实现，未逐项确认）
+- 任务栏浮层长期运行的 GDI 对象与句柄增长仅做短时抽样
 
 ## 待办
 
 1. P3-V 收尾（需你先配置凭据）：在你本机设置 `OPENCODE_API_KEY` 并授权后，跑真实额度请求与官方控制台比对，据此决定是否正式支持 OpenCode Go；P4 再评估 DPAPI 凭据界面
 2. P4：真机验收（Win10、DPI/主题、睡眠唤醒、断网恢复、登录自启动）、`measure.ps1` 长期资源采样、打包与文档同步
 3. P4 前需用户确认：是否把 OpenCode Go 列为正式支持平台（依赖真实账户验收结果）
+4. P5 实机验收：任务栏自动隐藏、全屏应用、睡眠唤醒、Explorer 重启、副屏任务栏、五档 DPI、深浅主题、悬停 Tooltip 与左键详情视觉
 
 ## 已知问题与风险
 
@@ -97,4 +108,6 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-结果（P3-V 第三轮，2026-11-27）：`cargo test` 55 项通过；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过（556,544 字节）；`tools\test-rpc.ps1` 13/13（退出码 0）、`test-tray.ps1`（注册与单实例）、`test-recovery.ps1`、`test-interaction.ps1`（正常退出 7 ms）、`test-opencode.ps1`（阻塞 24 秒 + 独立退避 + 阻塞中退出）全部通过。`dist\codex-taskbar.exe` 未被替换，哈希仍为 `FF7FE0A8…FD6B`。真实 OpenCode 额度请求返回 401（key 不被接受），真实账户验收仍未完成。
+结果（P5，2026-11-27）：`cargo test` 73 项通过（新增任务栏布局、额度分级、设置合法化、平台顺序与占位 4 组）；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过（602,112 字节）；`tools\test-rpc.ps1` 13/13、`test-tray.ps1`（注册与单实例，未重启 Explorer）、`test-recovery.ps1`、`test-interaction.ps1`（正常退出 7 ms）、`test-opencode.ps1`（阻塞 24 秒 + 独立退避 + 阻塞中退出）全部通过。任务栏浮层在 Win11 26200 实测：居中 312×22（12 号）、388×28（16 号）、居左 274×19（10 号）、简洁居右 212×22，均落在空白带 348–1721 内；`dist\codex-taskbar.exe` 未被替换。真实 OpenCode 额度请求仍为 401，账户验收未完成。
+
+结果（P5 字号快捷项，2026-11-27）：`cargo test` 73 项通过（`TaskbarSettings::stepped` 的四档步进与边界断言并入既有设置测试）；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过（603,136 字节）。「字体大小」子菜单新增「增大字号」「减小字号」，到 10 号或 16 号时对应项置灰；菜单项的真实鼠标点击未做自动化验证。
