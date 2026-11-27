@@ -2,7 +2,7 @@
 
 本报告保留 2026-10-02 的旧版实测。2026-10-12 额度故障诊断修复版为 509,440 字节，SHA-256：`FF7FE0A8772DF75EE1CA77AA2F927614395A35AD59302A4F41A0E2115C52FD6B`；未重新进行资源采样。下文的旧交付哈希和资源数值不适用于新版。
 
-P3 构建（2026-11-27）：`target\release\codex-taskbar.exe` 为 546,816 字节（P2 构建 512,000 字节，+34,816）。25 秒隔离目录短采样：Working Set 10.52 MiB、Private Bytes 1.74 MiB、线程 5、句柄 161；对照 P2 运行实例 9.67 MiB，增幅约 0.85 MiB，在「<2 MiB」优化目标内。该采样处于「未找到 Codex CLI」状态，未包含 CLI 子进程，不是长期采样；完整数据留 P4。
+P3 构建（2026-11-27）：`target\release\codex-taskbar.exe` 为 555,520 字节（P2 构建 512,000 字节，+43,520；P3 首版 546,816 字节，P3-V 修复退出阻塞后 +8,704）。25 秒隔离目录短采样：Working Set 10.52 MiB、Private Bytes 1.74 MiB、线程 5、句柄 161；对照 P2 运行实例 9.67 MiB，增幅约 0.85 MiB，在「<2 MiB」优化目标内。该采样处于「未找到 Codex CLI」状态，未包含 CLI 子进程，不是长期采样；完整数据留 P4。
 
 测试日期：2026-10-02。Windows 11 家庭版中文版，Build 26200，x64，96 DPI（100%）。Rust 1.99.0 / MSVC，Release `opt-level=s`、LTO、静态 CRT。Codex CLI `0.159.0-alpha.12.1`。
 

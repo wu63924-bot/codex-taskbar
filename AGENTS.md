@@ -35,6 +35,7 @@ cargo build --release
 .\tools\test-recovery.ps1     # 失败退避与自动恢复
 .\tools\test-interaction.ps1  # 菜单、手动刷新、60 秒调度、查询中退出
 .\tools\test-tray.ps1         # 原生托盘与单实例
+.\tools\test-opencode.ps1     # OpenCode 阻塞、独立退避、阻塞中退出（本地黑洞代理，不联网）
 .\tools\measure.ps1 -Seconds 600   # 资源采样
 ```
 
