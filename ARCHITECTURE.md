@@ -77,6 +77,7 @@ src/diagnostics.rs 小改 classify 增加平台参数（401 文案平台化）�
 pub mod window_kind {
     pub const FIVE_HOUR: &str = "five_hour";
     pub const WEEKLY: &str = "weekly";
+    pub const MONTHLY: &str = "monthly";   // P3：OpenCode Go 月度窗口
 }
 
 pub enum ErrorKind { Auth, Denied, Network, Timeout, RateLimited, Parse, Internal, Unknown }
@@ -99,12 +100,14 @@ pub struct FetchCtx { pub wake: Option<usize>, pub stop: Arc<AtomicBool> }
 pub struct FetchOutput { pub snapshot: QuotaSnapshot, pub account_key: Option<String> }
 
 pub trait Provider {                  // 不强制 Send：仅在 worker 线程内构造与使用
-    #[allow(dead_code)]
-    fn id(&self) -> &'static str;     // "codex"；P3 多平台注册使用
+    fn id(&self) -> &'static str;     // "codex" / "opencode"
     fn fetch(&mut self, ctx: &FetchCtx) -> Result<FetchOutput, ProviderError>;
     fn on_wake(&mut self) -> Result<bool, ProviderError> { Ok(false) }  // 推送通知
     fn on_success(&mut self) {}
     fn on_failure(&mut self, _error: &ProviderError) -> Option<String> { None }
+    // P3：缓存按平台分文件，文件名校验与过期规则由实现自持
+    fn load_cache(&mut self, now: u64) -> Option<(QuotaSnapshot, String)>;
+    fn save_cache(&mut self, snapshot: &QuotaSnapshot, account_key: &str) -> bool;
 }
 ```
 
@@ -185,7 +188,7 @@ startup / icon 为叶子模块，不反向依赖
 
 由 CLI 管理登录；本工具 `account/read` 传 `refreshToken:false`，账户指纹 = 账户响应 JSON 的 `DefaultHasher`（16 位 hex），不落盘凭据，不写 `auth.json`。
 
-### OpenCode Go（设计，未实现）
+### OpenCode Go（P3 已实现，仅 Mock 与离线验证）
 
 额度接口候选（`已验证` 仅指端点存在）：
 
@@ -293,3 +296,23 @@ startup / icon 为叶子模块，不反向依赖
 - `Cache::valid()` 仍要求 16 位十六进制 `account_key`，因此 `cache-opencode.json` 的校验差异（`Cache::valid_for(platform)`）仍是 P3 待办，见第 4 节。
 - `codex::now()` 被 `worker`/`tray` 复用，属位置耦合；P3 前可移至公共模块（无行为影响）。
 - 多平台端到端故障隔离只能由 P3 的真实双平台运行或扩展脚本实证，当前由接口契约 + 单测 + 单平台真机脚本保证。
+
+## 14. P3 实现记录（2026-11-27）
+
+本轮接入 OpenCode Go 与双平台状态栏。改 6 个文件、新增 2 个文件；`dist\` 未替换。
+
+| 事项 | 落地结果 |
+|---|---|
+| HTTP 客户端 | 新增 `src/http.rs`：WinHTTP + 静态 CRT，无新 crate；主机白名单 `opencode.ai`，响应上限 64 KiB，超时 5/10/15/20 秒，`Handle` RAII 关闭句柄；证书校验保持 WinHTTP 默认（未关闭） |
+| 代理 | 优先级 `HTTPS_PROXY`→`https_proxy`→`ALL_PROXY`→`all_proxy`→IE 系统代理→直连；不用 `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`（WPAD 可能阻塞）；日志只记 `proxy_source=env\|system\|direct`，不记地址；未实现 `NO_PROXY` |
+| 状态码映射 | 401→Auth、403→Denied、429→RateLimited、5xx→Internal、其余→Unknown；`Retry-After` 仅在纯数字且小于上限时采用 |
+| OpenCode Provider | 新增 `src/opencode.rs`：`GET https://opencode.ai/zen/go/v1/usage` + `Authorization: Bearer`；兼容 `usage.{rolling,weekly,monthly}` 与扁平 `rollingUsage/...` 两种形状；字段缺失即未知，不填 0；`percent/usedPercent/usagePercent` 统一按「已用」处理（`used_percent()` 为唯一假设点），剩余 = 100 − 已用 |
+| 账户指纹 | API key 的 FNV-1a 64 位（16 hex），不落盘密钥；指纹不符即丢弃旧缓存 |
+| 缓存隔离 | Codex 继续用 `cache.json`（旧结构不变）；OpenCode 用 `cache-opencode.json`（`QuotaSnapshot` 原生结构，含 monthly）；两文件互不覆盖 |
+| 调度 | 仍为单 worker；`Slot` 加 `activation: Activation{Always, Setting(fn(&Settings)->bool)}`，启用判定由注入的函数决定，`worker` 内无平台分支；启用瞬间 `deadline=now` 立即查询并清零失败；禁用平台不进入 `views`，也不被调度 |
+| 界面 | `tray` 用 `Views{platforms:[PlatformView{id,view}]}`；主图标取 `main_platform` 对应平台，缺失时回退第一个；单平台 Tooltip 与 P2 逐字一致（首行 `Codex Usage`），多平台先输出每平台一行摘要、再展开主平台明细；`fit()` 按 UTF-16 码元整行取舍，上限 127 |
+| 菜单 | 新增「启用 OpenCode Go」（勾选态；无 `OPENCODE_API_KEY` 时拒绝启用并提示）与「主图标平台」子菜单；仅 Codex 启用时菜单结构保持 P2 顺序；重置机会条目只对支持该概念的平台显示 |
+| 通知 | 跟随主平台；切换平台或增删平台时清空 `notice_mask`，避免误报额度恢复 |
+| 未配置凭据 | 返回 `ErrorKind::Auth`（300 秒退避），不发起任何网络请求 |
+
+已知限制：`NO_PROXY` 未实现；月度窗口与百分比方向仍是待实测假设；真实账户验收未完成。

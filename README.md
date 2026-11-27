@@ -1,6 +1,6 @@
 # Codex Taskbar V1
 
-Windows 10/11 x64 原生 Codex 额度托盘工具。Rust + Win32，主图标显示 5 小时剩余额度；每周额度与重置时间放在系统 Tooltip 和原生菜单中。
+Windows 10/11 x64 原生额度托盘工具。Rust + Win32，主图标显示主平台（默认 Codex）的 5 小时剩余额度；每周/每月额度与重置时间放在系统 Tooltip 和原生菜单中。P3 起支持 Codex 与 OpenCode Go 双平台，默认只启用 Codex。
 
 ## 运行
 
@@ -10,7 +10,7 @@ Windows 10/11 x64 原生 Codex 额度托盘工具。Rust + Win32，主图标显�
 
 - 左键：立即刷新；并发点击合并。
 - Hover：5h/Weekly 剩余、重置时间及缓存状态。
-- 右键：立即刷新、开机启动、通知设置、关于、退出。
+- 右键：立即刷新、开机启动、启用 OpenCode Go、主图标平台、通知设置、关于、退出。
 - 开机启动与通知默认关闭。启动项存于当前用户 HKCU Run，无需管理员权限。
 - 删除便携程序前，关闭“开机启动”。直接删除 EXE 后，程序无法自行清理启动项。
 - 移动程序后运行新位置的 EXE，会修正已启用的启动项；先退出旧实例。
@@ -31,7 +31,7 @@ Weekly 不替代主图标，也不会将 5h 数值强行改成 Weekly 数值。W
 
 ## 额度读取与隐私
 
-通过 `codex app-server --stdio` 的 `account/read` 和 `account/rateLimits/read` 只读查询。工具不直接读取 `auth.json`，不保存 token、完整账户响应或完整 RPC，不发送模型请求、不兑换重置机会、不直接访问网络。CLI 自身管理登录并可能访问额度服务。
+Codex 部分通过 `codex app-server --stdio` 的 `account/read` 和 `account/rateLimits/read` 只读查询。工具不直接读取 `auth.json`，不保存 token、完整账户响应或完整 RPC，不发送模型请求、不兑换重置机会。Codex 额度不直接访问网络；只有启用 OpenCode Go 后，程序才用 WinHTTP 直连开放接口。CLI 自身管理登录并可能访问额度服务。
 
 仅对本工具启动的 CLI 子进程关闭 analytics、OTEL 输出，以及额度读取不需要的 MCP、插件、Apps、工具宿主和自动 daemon 功能。不会修改用户的 Codex 配置文件或其他正在运行的 Codex 进程。
 
@@ -46,6 +46,18 @@ CLI 查找顺序：`CODEX_TASKBAR_CLI` 完整路径、PATH 中的 `codex.exe`、
 - `settings.json`：通知设置，仅更改设置时写入。
 - `cache.json`：额度、重置时间、非凭据账户指纹，最长每分钟写入一次。
 - `log.txt`：状态变化、失败请求阶段/耗时/RPC 错误码/分类、重试次数与下次时间，上限 1 MB。仅记录代理变量是否存在，不输出其值；RPC 和 stderr 仅记录固定分类，不输出原始内容、Token、邮箱、账户 ID 或 URL。
+- `cache-opencode.json`：OpenCode Go 额度（含月度窗口）与 API key 的 FNV-1a 指纹，不保存密钥。
+
+## 多平台（P3）
+
+默认只显示 Codex，行为与 P2 完全一致（主图标 `Codex Usage`、Tooltip 首行不变）。启用 OpenCode Go 需要两步：
+
+1. 设置用户环境变量 `OPENCODE_API_KEY`（程序不读取、不落盘真实密钥，只保存其指纹）。
+2. 右键菜单勾选「启用 OpenCode Go」；未检测到变量时会提示并拒绝启用。
+
+启用后：主图标显示「主图标平台」所选平台的 5 小时剩余；Tooltip 先给每个平台一行摘要（5小时/本周/本月），再展开主平台明细，总长不超过 127 个 UTF-16 码元；菜单按平台分组，主平台的重要信息在前。两个平台各自独立失败计数、独立退避与独立缓存，禁用平台不发起任何网络请求。
+
+OpenCode Go 的接口字段与百分比方向只按第三方资料实现，**尚未用真实账户验收**，因此不视为正式支持；`NO_PROXY` 未实现。
 
 ## 构建与验证
 

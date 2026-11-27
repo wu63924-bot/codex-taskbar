@@ -1,5 +1,26 @@
 # V1 验证记录
 
+## 2026-11-27 P3：OpenCode Go 接入与双平台状态栏
+
+以下为本机实际执行结果；测试所用可执行文件为 `target\release\codex-taskbar.exe`（P3 构建，546,304 字节），`dist\codex-taskbar.exe` 未被替换。
+
+- `cargo test` 50 项通过（P2 的 26 项一项未删、断言未放宽，新增 24 项）。
+  - OpenCode 数据层 11 项：两种响应形状、三窗口、缺失字段不入集合、真实 0%、越界与非法数值、无效重置时间、非法 JSON、空负载、指纹稳定性。
+  - 调度与隔离 8 项：按平台退避、认证/403 ≥300 秒、最小 deadline、禁用不调度、双平台隔离、启用跟随设置、视图只含启用平台、成功清零。
+  - 界面 5 项：单平台 Tooltip 与 P2 逐字一致（首行 `Codex Usage`）、多平台摘要优先、Tooltip ≤127 UTF-16、主平台回退、平台标签与菜单标题。
+- `cargo clippy --all-targets -- -D warnings` 通过，无警告；`cargo build --release` 通过。
+- `tools\test-rpc.ps1` 13/13（退出码 0），脚本断言未修改，说明 `--probe` 输出结构与 P2 一致。
+- `tools\test-tray.ps1` 托盘注册与单实例 Pass（未执行 Explorer 重启项）。
+- `tools\test-recovery.ps1` 首次失败不立即重试、60 秒退避后自动恢复 Pass。
+- `tools\test-interaction.ps1` 原生菜单、左键刷新、60 秒自动刷新 Pass，查询中退出 7 ms。
+- `--probe` 键集与 P2 基线完全一致（`five_hour/weekly/reset_count/reset_details/fetched_at`），读数 5h 98%、Weekly 78%、可用重置机会 2。
+- 双平台离线验证（隔离 `LOCALAPPDATA`、未配置 `OPENCODE_API_KEY`）：
+  - `opencode_enabled=false`：日志只有 `monitor_started`、`proxy_variables=none`、`proxy_source=system` 与 Codex 的重试行，无任何 OpenCode 记录 → 禁用平台不发请求。
+  - `opencode_enabled=true` 且主平台为 OpenCode：Codex 与 OpenCode 各自 `retry_scheduled failures=1`，OpenCode 为 300 秒、Codex 为 60 秒 → 独立失败计数与独立退避，一方失败不影响另一方。
+  - 未配置凭据时不发起网络请求；日志无密钥、无响应原文、无代理地址。
+- 性能短采样（25 秒，隔离目录）：Working Set 10.52 MiB、Private 1.74 MiB、5 线程、161 句柄。不是长期采样，长期数据留 P4。
+- 未完成：**真实 OpenCode Go 账户验收**（本机 `OPENCODE_API_KEY` 未配置且未获授权）。接口结构、百分比方向（统一按「已用」解释）、月度窗口、真实 401/429 处理、账户切换均未与官方控制台比对，因此不得把 OpenCode Go 视为已正式支持。
+
 ## 2026-11-27 P2：Provider 架构改造与 Codex 迁移
 
 以下为本机实际执行结果。

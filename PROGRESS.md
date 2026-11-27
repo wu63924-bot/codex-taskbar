@@ -9,12 +9,12 @@
 | P0 | 项目审查、规范检查、基线冻结 | 已完成（2026-11-26） |
 | P1 | 需求文档、技术调研、架构设计 | 已完成（2026-11-27） |
 | P2 | Provider 架构改造、Codex 迁移与行为等价验证 | 已完成，待用户批准 P3（2026-11-27） |
-| P3 | OpenCode Go 接入、多平台状态栏改造 | 未开始 |
+| P3 | OpenCode Go 接入、多平台状态栏改造 | 代码与离线验证完成；真实账户验收未完成（2026-11-27） |
 | P4 | 综合测试、性能优化、实机验收及打包 | 未开始 |
 
 ## 当前阶段
 
-P2 已完成：Provider 抽象与 Codex 迁移落地，Codex 行为逐项等价（实现记录见 `ARCHITECTURE.md` 第 13 节）；`dist\` 交付物未替换，等你批准 P3。
+P3 已实现：OpenCode Go Provider（WinHTTP）、双平台调度与状态栏（实现记录见 `ARCHITECTURE.md` 第 14 节）。本机未配置 `OPENCODE_API_KEY`，未做真实账户验收，因此**不宣称正式支持 OpenCode Go**；等你批准 P4。
 
 ## 已完成并已验证
 
@@ -39,6 +39,10 @@ P2 已完成：Provider 抽象与 Codex 迁移落地，Codex 行为逐项等价�
 - 五档 GDI 图标位图（16/20/24/28/32 px）已生成并检查
 - 10 分钟资源采样：主程序平均 Working Set 9.68 MiB，全链路平均 82.63 MiB，最大子进程数 2
 
+- 2026-11-27 P3 实现：新增 `src/http.rs`（WinHTTP、白名单、超时、代理优先级、RAII）与 `src/opencode.rs`（额度解析、指纹缓存、Provider）；`worker` 改为 `Vec<Slot>` + `Activation` 注入启用判定；`tray` 改为 `Views` 渲染、多平台 Tooltip、主图标平台切换与启用开关；`provider`/`codex`/`storage` 相应扩展
+- 2026-11-27 P3 验证：`cargo test` 50 项通过、Clippy 无警告、Release 构建通过（546,304 字节）；`test-rpc` 13/13、`test-tray`、`test-recovery`、`test-interaction`（退出 7 ms）全通过；`--probe` 键集与 P2 基线一致
+- 2026-11-27 P3 双平台离线验证：`opencode_enabled=false` 时日志无任何 OpenCode 记录（不发请求）；启用且无凭据时 OpenCode 独立失败并 300 秒退避，Codex 的 60 秒退避不受影响；日志新增 `proxy_source=system`，未出现密钥或响应原文
+- 2026-11-27 P3 性能短采样：25 秒隔离目录运行，Working Set 10.52 MiB、Private 1.74 MiB、5 线程、161 句柄（对比 P2 运行实例 9.67 MiB，增幅 <2 MiB 目标内）
 详细记录见 `VALIDATION.md`、`PERFORMANCE.md`。
 
 ## 未验证（不能视为通过）
@@ -54,13 +58,16 @@ P2 已完成：Provider 抽象与 Codex 迁移落地，Codex 行为逐项等价�
 - 瞬时 CPU 峰值
 - 修复版未重新做资源采样，`PERFORMANCE.md` 中的旧哈希与数值不适用于当前交付物
 - 迁移后实例由无代理变量的 shell 启动（日志 `proxy_variables=none`），真实查询仍成功；从带用户级 `HTTP_PROXY`/`HTTPS_PROXY` 的环境启动未单独验证
-- 多平台故障隔离的端到端行为：P2 只有单 Provider，隔离能力由接口契约与 `worker::tests` 单测保证，未经双平台真实运行验证
+- 双平台故障隔离：隔离目录实测「禁用不发请求」「启用后独立 300 秒退避、Codex 不受影响」；真实双账户同时在线运行未验证
+- OpenCode Go 真实账户验收：本机未配置 `OPENCODE_API_KEY`，接口结构、采集与百分比方向均未与官方控制台比对
+- OpenCode 账户切换：缓存按 key 指纹隔离，切换后丢弃旧缓存只有单测覆盖，未做真实换 key
+- `NO_PROXY` 未实现：设置了该变量的用户仍会走代理
 
 ## 待办
 
-1. P3：OpenCode Go 接入（WinHTTP 客户端 + 响应解析 + 双平台状态栏 + `Cache::valid_for(platform)`）
-2. P4：真机验收（Win10、DPI/主题、睡眠唤醒、断网恢复、登录自启动）、`measure.ps1` 资源采样、打包与文档同步
-3. P3 开工前需用户确认：OpenCode 响应结构的实测方式（需用户自己的 key）、凭据来源、是否启用双托盘图标
+1. P4：真实 OpenCode Go 账户验收（用户配置 `OPENCODE_API_KEY` 后，与官方控制台同刻比对百分比方向、重置时间）；凭据 DPAPI 方案评估
+2. P4：真机验收（Win10、DPI/主题、睡眠唤醒、断网恢复、登录自启动）、`measure.ps1` 长期资源采样、打包与文档同步
+3. P4 前需用户确认：是否把 OpenCode Go 列为正式支持平台（依赖真实账户验收结果）
 
 ## 已知问题与风险
 
@@ -70,11 +77,11 @@ P2 已完成：Provider 抽象与 Codex 迁移落地，Codex 行为逐项等价�
 - `PERFORMANCE.md` 混有多个历史候选版本的哈希与数值，引用时须核对版本
 - 日志显示 `account/read` 曾连续 18 次 15 秒（CLI 侧超时）`rpc_code=-32603` 失败并退避至 300 秒，随后 `quota_recovered`；根因未定位，分类仍依赖 CLI 文案
 - `PERFORMANCE.md` 未随迁移与实例切换重新采样
-- P1 待确认决策（`ARCHITECTURE.md` 第 11 节）：OpenCode 响应结构待实测、WinHTTP 与 ureq 取舍、凭据来源（环境变量/DPAPI）、单图标与双图标、WinHTTP 代理口径、双平台 Tooltip 取舍
-- OpenCode Go 额度响应字段目前只有第三方实现 CodexBar 的文档，以及「端点存在（未认证返回 401）」的公开证据；官方仅文档化 CSV 用量导出，P3 开工前必须用真实 key 实测一次
+- P1 决策已在 P3 定案：WinHTTP（无新 crate）、环境变量凭据、单图标 + 主平台切换、多平台 Tooltip「摘要优先」；OpenCode 响应结构仍待真实 key 实测
+- OpenCode Go 额度响应字段目前只有第三方实现 CodexBar 的文档，以及「端点存在（未认证返回 401）」的公开证据；P3 按两种已知形状做了容错解析，未用真实 key 验证
 - P2 reviewer 核对结论：403 退避 300 秒与基线 `error.contains("HTTP 403")` 一致；401 只清内存、不删磁盘缓存，与基线一致；退出日志行集与基线一致
 - `test-interaction.ps1` 的 `PendingRpcShutdownMs` 单次出现 118 ms，随后复跑为 7 ms，判定为测量噪声；若再次复现需单独排查
-- `codex::now()` 仍被 `worker`/`tray` 复用，属模块位置耦合（无行为影响），P3 前可移到公共模块
+- `codex::now()` 仍被 `worker`/`tray` 复用，属模块位置耦合（无行为影响），可在 P4 移至公共模块
 
 ## 最近一次验证命令
 
@@ -85,4 +92,4 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-结果（P2，2026-11-27）：`cargo test` 26 项通过；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过；`tools\test-rpc.ps1` 13/13（退出码 0）、`test-tray.ps1`（注册与单实例，未重启 Explorer）、`test-recovery.ps1`（60 秒退避后自动恢复）、`test-interaction.ps1`（菜单、左键刷新、60 秒调度、查询中退出 7 ms）全部通过；`--probe` 输出键集与改造前一致。`dist\codex-taskbar.exe` 未被替换，哈希仍为 `FF7FE0A8…FD6B`。
+结果（P3，2026-11-27）：`cargo test` 50 项通过；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过（546,304 字节）；`tools\test-rpc.ps1` 13/13（退出码 0）、`test-tray.ps1`（注册与单实例，未重启 Explorer）、`test-recovery.ps1`（60 秒退避后自动恢复）、`test-interaction.ps1`（菜单、左键刷新、60 秒调度、查询中退出 7 ms）全部通过；`--probe` 输出键集与 P2 基线一致。`dist\codex-taskbar.exe` 未被替换，哈希仍为 `FF7FE0A8…FD6B`，测试结束后已恢复该程序运行。
