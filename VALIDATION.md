@@ -65,6 +65,25 @@
 - 放置失败（`place()` 返回 `None`）从静默 `hide()` 改为记 `taskbar_hidden reason=place`，便于后续定位。
 - 撤销 `b1ea593` 的「图标常驻 + `mode` 两档」，恢复到三档；「仅任务栏」模式完全不注册托盘图标（用户要求只要任务栏浮层）。
 
+### 追加修复：点击任务栏后浮层消失（2026-11-27）
+
+现象：点击任务栏或桌面任何位置后，任务栏中间额度消失，且不回来自行恢复。
+
+定位过程（可复现证据）：浮层窗口仍然 `IsWindowVisible=1`、矩形正常，但对其矩形做屏幕取样只得到 1 种颜色（任务栏背景 `1C1C1C`）；同时 `GetWindow(hwnd, GW_HWNDPREV)` 返回 `Shell_TrayWnd`，即浮层被任务栏压到下层。点击任务栏会让 Explorer 把 `Shell_TrayWnd` 提到 topmost 组顶，独立置顶窗口竞争失败。
+
+修复：
+
+- `CreateWindowExW` 的 owner 改为 `FindWindowW("Shell_TrayWnd")`：owned window 始终压在 owner 之上，点击任务栏不会再被压到下层。
+- 增加 `REPAINT_AFTER`（5 秒）心跳：签名未变也强制重绘并重新 `SetWindowPos(HWND_TOPMOST)`，作为表面丢失或被动 Z 序变化的兜底。
+- `Taskbar::alive()` + `taskbar_sync()` 每轮检查：owner 为任务栏后，Explorer 重启会连带销毁 owned window，检测到即重建。
+
+验证（构建 606,208 字节，`cargo test` 74 项、Clippy、Release 均通过）：
+
+- 依次真实点击 (700,1064)、(1400,1064)、(600,700)、(1050,1064)、(900,1000) 五个位置，浮层每次采样均为 `vis=1`、`267×25`、45 种颜色（内容完整），`GW_HWNDPREV` 不再出现 `Shell_TrayWnd`。
+- 修复前同一操作序列：点击后颜色数由 30 掉到 1，约 7 秒后由心跳重绘恢复；修复后无掉色。
+
+未验证：Explorer 重启后 `alive()` 重建路径未实机执行（需重启桌面）；5 秒心跳对长期 CPU/内存占用的影响未重新采样。
+
 ### 未验证 / 未通过
 
 - 开始菜单、任务视图长时间停留时浮层是否保持可见（未逐项采样）。

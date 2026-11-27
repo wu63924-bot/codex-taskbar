@@ -11,6 +11,7 @@ use std::{
     hash::{Hash, Hasher},
     mem::zeroed,
     ptr::{null, null_mut},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -39,6 +40,8 @@ const TIP_TIMER: usize = 1;
 const TIP_DELAY_MS: u32 = 600;
 /// 连续多少轮检测到抑制才隐藏浮层（每轮 5 秒）。
 const SUPPRESS_STREAK: u32 = 2;
+/// 即使内容未变也强制重绘的间隔：分层窗口表面可能被 DWM 丢弃，丢失后不重绘会永久空白。
+const REPAINT_AFTER: Duration = Duration::from_secs(5);
 /// 浮层窗口类名，同时供探测脚本识别。
 pub const CLASS: &str = "CodexTaskbar.QuotaOverlay";
 /// 内容区左右留白与上下留白（逻辑像素）。
@@ -872,6 +875,8 @@ pub struct Taskbar {
     suppressed_streak: u32,
     /// 连续几何识别失败轮数：布局短暂变化时先保持原样。
     geometry_streak: u32,
+    /// 上次成功提交帧的时刻：内容未变时也按间隔重绘，避免表面丢失后永久空白。
+    painted_at: Option<Instant>,
 }
 
 impl Taskbar {
@@ -886,6 +891,9 @@ impl Taskbar {
             window_class.lpszClassName = class.as_ptr();
             // 重复注册返回 0 但类已存在，忽略即可。
             RegisterClassW(&window_class);
+            // 用任务栏本身作 owner：点击任务栏会让 Shell_TrayWnd 置顶，owned window 始终压在
+            // owner 之上，因此浮层不会被任务栏挤到下面去。找不到任务栏时退回无 owner。
+            let tray = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                 class.as_ptr(),
@@ -895,7 +903,7 @@ impl Taskbar {
                 0,
                 1,
                 1,
-                null_mut(),
+                tray,
                 null_mut(),
                 instance,
                 null(),
@@ -937,8 +945,14 @@ impl Taskbar {
                 hidden_streak: 0,
                 suppressed_streak: 0,
                 geometry_streak: 0,
+                painted_at: None,
             })
         }
+    }
+
+    /// 窗口是否仍然存在：owner 是任务栏，Explorer 重启会连带销毁 owned window。
+    pub fn alive(&self) -> bool {
+        unsafe { IsWindow(self.hwnd) != 0 }
     }
 
     /// 依据当前额度与设置刷新浮层。任何失败都退化为隐藏。
@@ -1001,7 +1015,10 @@ impl Taskbar {
                 alpha.hash(&mut hasher);
                 (palette.label, palette.good, palette.warn).hash(&mut hasher);
                 let signature = hasher.finish();
-                if signature == self.signature && self.visible {
+                // 内容未变也按固定间隔重绘：DWM 可能丢弃分层窗口表面，丢后不重绘就永久空白；
+                // 顺带用 HWND_TOPMOST 把窗口重新提到 topmost 组顶，避免被任务栏弹出层压住。
+                let stale = self.painted_at.is_none_or(|at| at.elapsed() >= REPAINT_AFTER);
+                if signature == self.signature && self.visible && !stale {
                     return;
                 }
                 // 先调整窗口位置与尺寸，再提交整帧，避免分层窗口尺寸不一致。
@@ -1020,6 +1037,7 @@ impl Taskbar {
                 }
                 self.hidden_streak = 0;
                 self.signature = signature;
+                self.painted_at = Some(Instant::now());
                 if !self.visible {
                     ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                     self.visible = true;
@@ -1079,6 +1097,7 @@ impl Taskbar {
         // 浮层隐藏时一并收起悬停提示，避免提示残留在桌面上。
         self.hide_tip();
         self.signature = 0;
+        self.painted_at = None;
     }
 
     /// 由宿主在退出时调用。

@@ -428,6 +428,12 @@ unsafe fn taskbar_sync(hwnd: HWND, state: &mut State) {
             state.taskbar = None;
             return;
         }
+        // owner 是任务栏：Explorer 重启会连带销毁 owned window，这里检测并重建。
+        if let Some(taskbar) = &state.taskbar
+            && !taskbar.alive()
+        {
+            state.taskbar = None;
+        }
         if state.taskbar.is_none() {
             state.taskbar = Taskbar::attach(hwnd);
             if state.taskbar.is_none() {

@@ -336,7 +336,7 @@ startup / icon 为叶子模块，不反向依赖
 |---|---|---|
 | `SetParent` 嵌入 `Shell_TrayWnd` | 否决 | 需依赖 Explorer 内部窗口层级；Win11 XAML 任务栏下渲染层级与输入路由不可控，Explorer 重启后子窗口被连带销毁 |
 | DeskBand / AppBar | 否决 | DeskBand 在 Win11 被移除；AppBar 会挤压任务栏布局，与「不遮挡其他元素」目标冲突 |
-| 独立置顶 layered 窗口 | **采用** | 不注入、不 Hook、不改系统文件；失败即隐藏，托盘路径零改动 |
+| 独立置顶 layered 窗口（owner = `Shell_TrayWnd`） | **采用** | 不注入、不 Hook、不改系统文件；owner 用任务栏本身可让 owned window 始终压在 owner 之上，点击任务栏时不会被挤到下面 |
 
 ### 16.2 模块与数据流
 
@@ -362,6 +362,7 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 3. DPI 用 `GetDpiForMonitor(MDT_EFFECTIVE_DPI)`；进程为 Per-Monitor V2，坐标全部为物理像素，只有「设置值 → 物理值」走 `scale()`。
 4. 实测（Win11 26200，1920×1080，96 DPI）：`ReBarWindow32` 40–348、`TrayNotifyWnd` 1721–1920 → 空白带 348–1721（1373 px）。
 5. 锚点 `left`/`center`/`right` + `offset_px`，结果夹取到空白带内；空白带窄于 `MIN_WIDTH` 时隐藏。
+6. 浮层 `CreateWindowExW` 的 owner 传 `FindWindowW("Shell_TrayWnd")`（找不到才传空）：owned window 永远在 owner 之上，实测点击任务栏后不再被 `Shell_TrayWnd` 压到下层（此前 `GW_HWNDPREV` 会变成 `Shell_TrayWnd`，屏幕上只剩任务栏背景）。代价是 Explorer 重启会连带销毁 owned window，因此 `taskbar_sync()` 每轮用 `Taskbar::alive()` 检查并重建。
 
 ### 16.4 绘制与 alpha
 
@@ -369,7 +370,7 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 - GDI `DrawTextW`/`TextOutW` **只写 RGB 并清零 alpha 通道**，因此先测每段宽度并把文字画到 DIB 上得到覆盖率，再按 `blend()` 与预乘背景合成；实测若跳过这一步，DWM 把像素当作「alpha=0 但 RGB 非零」处理，出现异色与命中测试穿透。
 - DIB 与字体必须在 `UpdateLayeredWindow` **之后**释放：提前解选会让提交读到空位图，`GetLastError()` 返回 31。
 - `ANTIALIASED_QUALITY` 保证灰度抗锯齿（ClearType 会写入亚像素分量，破坏单通道覆盖率）。
-- 变更签名（文本 + 矩形 + alpha + 调色板哈希）相同且已可见时不重绘；纯位置变化只 `SetWindowPos`。
+- 变更签名（文本 + 矩形 + alpha + 调色板哈希）相同且已可见时跳过重绘，但**最多跳过 `REPAINT_AFTER`（5 秒）**：超时后强制重绘并重新 `SetWindowPos(HWND_TOPMOST)`，用于从 DWM 丢弃表面或 Z 序被动变化中恢复。
 
 ### 16.5 事件与兜底
 
