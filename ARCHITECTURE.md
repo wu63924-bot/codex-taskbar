@@ -353,7 +353,7 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 1. **数据接入**：`PlatformData { short, name, windows[{label, remaining, resets_at}], updated_at, stale }`。模块内没有任何平台专属判断；平台名、窗口集合、顺序、隐藏全部由 `tray` 提供。
 2. **布局（纯函数，可单测）**：`cells()` 组装文本单元与额度分级，`place()` 在任务栏空白带内按锚点与偏移定位并夹取边界。
 3. **绘制**：`paint()` 用 GDI 在 32 位 DIB 上绘制文本得到覆盖率，再按 `premultiply/blend` 合成半透明背景与彩色文字，最后 `UpdateLayeredWindow` 整帧提交。
-4. **Win32 窗口**：`Taskbar::attach/sync/hide/destroy` 持有浮层与 tooltip，窗口过程把左键/右键动作 `PostMessage(ACTION)` 回宿主。
+4. **Win32 窗口**：`Taskbar::attach/sync/hide/destroy` 持有浮层与悬停提示窗口，窗口过程把左键/右键动作 `PostMessage(ACTION)`、悬停事件 `PostMessage(HOVER)` 回宿主。
 
 ### 16.3 任务栏定位
 

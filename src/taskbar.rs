@@ -20,6 +20,7 @@ use windows_sys::Win32::{
         Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
     },
     UI::{
+        // windows-sys 把 `WM_MOUSELEAVE`（675）放在 `Controls` 而不是 `WindowsAndMessaging`，该 glob 必须保留。
         Controls::*,
         HiDpi::*,
         Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
@@ -722,13 +723,16 @@ unsafe fn paint_tip(
         }
         for (index, line) in lines.iter().enumerate() {
             let line_text = wide(line);
-            TextOutW(
+            if TextOutW(
                 hdc.0,
                 pad_x,
                 pad_y + index as i32 * line_height,
                 line_text.as_ptr(),
                 line_text.len() as i32 - 1,
-            );
+            ) == 0
+            {
+                return Err("text");
+            }
         }
         let light = system_light_theme();
         let palette = palette(light, settings);

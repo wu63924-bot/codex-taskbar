@@ -20,6 +20,8 @@
 | 悬停提示 | 真实鼠标悬停 + 枚举本进程窗口 | 悬停约 0.6 秒后出现自绘提示 295×148，贴在浮层上方 4 px；移开鼠标立即隐藏，无残留窗口 |
 | Explorer 重启 | `taskkill /f /im explorer` 后自动重启 | 浮层 HWND 不变（独立窗口未随 Explorer 销毁），期间记 `taskbar_hidden reason=suppressed`，恢复后按新布局重新居中（左边界 839→824） |
 
+标准验证（自绘提示最终构建 606,208 字节）：`cargo test` 73 项通过、`cargo clippy --all-targets -- -D warnings` 通过、`cargo build --release` 通过。
+
 ### 本轮修复的缺陷
 
 1. tooltip 命中区只有 1×1 像素（`tool.rect` 创建后从未更新），除左上角单像素外永不触发悬停提示；同时 `TTM_ADDTOOLW` 在本机恒返回 0（注册失败）却仍保留 tooltip 窗口，鼠标移到浮层时进程在 `comctl32.dll` 内崩溃（异常 `0xc0000005`，偏移 `0x4912f`，Application Error 15:07:37）。
