@@ -47,6 +47,23 @@
 
 **真实账户验收（第二轮）**：`OPENCODE_API_KEY` 在 Process / User / Machine 与 `HKCU\Environment` 中仍未检测到，未发送任何真实额度请求；真实字段、百分比方向、官方控制台比对与双平台真实数值仍**未验证**。
 
+**真实账户验收（第三轮，2026-11-27）**：
+
+- 凭据状态：`OPENCODE_API_KEY` 在 User 作用域存在（`HKCU\Environment`，53 字符，无空白与引号）；Process 作用域仍是旧快照，因此由 User 作用域读取使用。
+- 官方规范核对（`https://opencode.ai/docs/console/go.md` 的「### Usage」）：
+  - 端点 `GET https://opencode.ai/inference/go/v1/usage`，`Authorization: Bearer <Go API key>`。
+  - 响应 `{"usage":{"rolling|weekly|monthly":{"status","percent","resetsAt"}}}`。
+  - `status` 为 `ok` 或 `rate-limited`；`percent` 是**已用**百分比（0..100 整数）；`resetsAt` 是 ISO 8601 字符串。
+  - 无有效 key → 401；key 无 Go 订阅 → 403 `EntitlementError`。
+- 本轮修复的缺陷：
+  1. **端点错误**：第三方资料记的 `/zen/go/v1/usage` 不存在，改为官方 `/inference/go/v1/usage`。
+  2. **恢复时间解析**：`resetsAt` 是 ISO 8601 字符串，原实现只认数字，会让恢复时间永远缺失；新增 `parse_iso8601()`（无新依赖）。
+  3. 补 `status=rate-limited` 且无 `percent` 时视为该周期耗尽。
+  4. `percent` = 「已用」的假设被官方文档证实正确，`used_percent()` 语义未改。
+- 真实请求结果：带本机 key 请求新端点返回 **401**（响应结构 `{type:"error", error:{type,message}}`），程序记录「认证失效（HTTP 401），请检查 OpenCode API Key」并 300 秒退避。按官方定义 401 表示 **key 不被接受**（订阅缺失应为 403）。
+- 因此真实额度数值、五小时/周/月读数、恢复时间与官方控制台比对仍然**未验证**；需要从 Console → API → personal API keys 重新复制有效 key。
+- 本轮验证：`cargo test` **55 项**（新增官方形状、`rate-limited` 无 percent、ISO 8601 边界）、Clippy 无警告、release **556,544 字节**；`test-rpc`、`test-tray`、`test-recovery`、`test-interaction`（7 ms）、`test-opencode`（阻塞 24 秒 + 独立退避 + 阻塞中退出）全部通过。
+
 ## 2026-11-27 P3：OpenCode Go 接入与双平台状态栏
 
 以下为本机实际执行结果；测试所用可执行文件为 `target\release\codex-taskbar.exe`（P3 构建，546,816 字节），`dist\codex-taskbar.exe` 未被替换。

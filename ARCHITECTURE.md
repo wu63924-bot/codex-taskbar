@@ -306,7 +306,7 @@ startup / icon 为叶子模块，不反向依赖
 | HTTP 客户端 | 新增 `src/http.rs`：WinHTTP + 静态 CRT，无新 crate；主机白名单 `opencode.ai`，响应上限 64 KiB，超时 5/10/15/20 秒，`Handle` RAII 关闭句柄；证书校验保持 WinHTTP 默认（未关闭）；禁用自动重定向（`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`），避免认证头被跳转到非预期域名 |
 | 代理 | 优先级 `HTTPS_PROXY`→`https_proxy`→`ALL_PROXY`→`all_proxy`→IE 系统代理→直连；直连时显式用 `WINHTTP_ACCESS_TYPE_NO_PROXY`，不隐式走机器级 WinHTTP 代理；不用 `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`（WPAD 可能阻塞）；日志只记 `proxy_source=env\|system\|direct`，不记地址；未实现 `NO_PROXY` |
 | 状态码映射 | 401→Auth、403→Denied、429→RateLimited、5xx→Internal、其余→Unknown；`Retry-After` 仅在纯数字且小于上限时采用 |
-| OpenCode Provider | 新增 `src/opencode.rs`：`GET https://opencode.ai/zen/go/v1/usage` + `Authorization: Bearer`；兼容 `usage.{rolling,weekly,monthly}` 与扁平 `rollingUsage/...` 两种形状；字段缺失即未知，不填 0；`percent/usedPercent/usagePercent` 统一按「已用」处理（`used_percent()` 为唯一假设点），剩余 = 100 − 已用 |
+| OpenCode Provider | 新增 `src/opencode.rs`：官方端点 `GET https://opencode.ai/inference/go/v1/usage` + `Authorization: Bearer`（2026-11-27 依官方文档核对，此前第三方资料的 `/zen/go/v1/usage` 不正确）；响应 `usage.{rolling,weekly,monthly}` 各含 `status`/`percent`/`resetsAt`，`percent` 为已用百分比、`resetsAt` 为 ISO 8601；另兼容早期扁平 `rollingUsage` 形状；字段缺失即未知、不填 0；`status=rate-limited` 且无 `percent` 视为该周期耗尽 |
 | 账户指纹 | API key 的 FNV-1a 64 位（16 hex），不落盘密钥；指纹不符即丢弃旧缓存 |
 | 缓存隔离 | Codex 继续用 `cache.json`（旧结构不变）；OpenCode 用 `cache-opencode.json`（`QuotaSnapshot` 原生结构，含 monthly）；两文件互不覆盖 |
 | 调度 | 仍为单 worker；`Slot` 加 `activation: Activation{Always, Setting(fn(&Settings)->bool)}`，启用判定由注入的函数决定，`worker` 内无平台分支；启用瞬间 `deadline=now` 立即查询并清零失败；禁用平台不进入 `views`，也不被调度 |
