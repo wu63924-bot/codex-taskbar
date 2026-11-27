@@ -38,8 +38,8 @@ pub const HOVER: u32 = WM_APP + 4;
 const TIP_CLASS: &str = "CodexTaskbar.QuotaTip";
 const TIP_TIMER: usize = 1;
 const TIP_DELAY_MS: u32 = 600;
-/// 连续多少轮检测到抑制才隐藏浮层（每轮 5 秒）。
-const SUPPRESS_STREAK: u32 = 2;
+/// 连续多少轮几何识别失败才隐藏浮层（每轮 5 秒）。
+const GEOMETRY_STREAK: u32 = 2;
 /// 即使内容未变也强制重绘的间隔：分层窗口表面可能被 DWM 丢弃，丢失后不重绘会永久空白。
 const REPAINT_AFTER: Duration = Duration::from_secs(5);
 /// 浮层窗口类名，同时供探测脚本识别。
@@ -293,8 +293,8 @@ unsafe fn geometry() -> Option<Geometry> {
     }
 }
 
-/// 任务栏自动隐藏且已滑出、或是全屏/演示状态时不应绘制。
-unsafe fn suppressed() -> bool {
+/// 任务栏自动隐藏且已滑出、全屏应用/演示模式、或前台窗口铺满整屏时不应绘制。
+pub fn suppressed() -> bool {
     unsafe {
         let mut data: APPBARDATA = zeroed();
         data.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
@@ -305,15 +305,54 @@ unsafe fn suppressed() -> bool {
             }
         }
         // 只认真全屏/演示态。`QUNS_BUSY` 覆盖面过宽（开始菜单、任务视图、任务栏弹出层等
-        // 普通交互都可能命中），会把浮层误判为应隐藏，因此不参与判断。
+        // 普通交互都可能命中），会让浮层误判为应隐藏，因此不参与判断。
         let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
         if SHQueryUserNotificationState(&mut state) >= 0
             && matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
         {
             return true;
         }
-        false
+        fullscreen_foreground()
     }
+}
+
+/// 前台窗口是否铺满其所在显示器。覆盖无边框全屏游戏、浏览器全屏与全屏视频这类
+/// `SHQueryUserNotificationState` 报不出来的场景。
+fn fullscreen_foreground() -> bool {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.is_null() {
+            return false;
+        }
+        // 桌面与任务栏本身不算全屏应用。
+        let shell = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
+        let desktop = FindWindowW(wide("Progman").as_ptr(), null());
+        if foreground == shell || foreground == desktop {
+            return false;
+        }
+        let mut window: RECT = zeroed();
+        if GetWindowRect(foreground, &mut window) == 0 {
+            return false;
+        }
+        let monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return false;
+        }
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return false;
+        }
+        covers(&window, &info.rcMonitor)
+    }
+}
+
+/// 窗口矩形是否完全覆盖显示器矩形；最大化窗口只覆盖工作区，因此不算全屏。
+fn covers(window: &RECT, monitor: &RECT) -> bool {
+    window.left <= monitor.left
+        && window.top <= monitor.top
+        && window.right >= monitor.right
+        && window.bottom >= monitor.bottom
 }
 
 /// 任务栏位置与可用空白带内的目标矩形。
@@ -856,8 +895,6 @@ pub struct Taskbar {
     visible: bool,
     /// 连续隐藏次数：只在状态首次变化时记录日志，避免刷屏。
     hidden_streak: u32,
-    /// 连续被抑制的轮数：用于避免浮层因瞬间状态切换而闪烁。
-    suppressed_streak: u32,
     /// 连续几何识别失败轮数：布局短暂变化时先保持原样。
     geometry_streak: u32,
     /// 上次成功提交帧的时刻：内容未变时也按间隔重绘，避免表面丢失后永久空白。
@@ -928,7 +965,6 @@ impl Taskbar {
                 signature: 0,
                 visible: false,
                 hidden_streak: 0,
-                suppressed_streak: 0,
                 geometry_streak: 0,
                 painted_at: None,
             })
@@ -947,20 +983,10 @@ impl Taskbar {
             return;
         }
         unsafe {
-            if suppressed() {
-                self.suppressed_streak = self.suppressed_streak.saturating_add(1);
-                // 短暂的状态切换（展开系统托盘面板、临时全屏）不隐藏浮层，连续两轮才隐藏。
-                if self.suppressed_streak >= SUPPRESS_STREAK {
-                    self.hide_with("suppressed");
-                    return;
-                }
-            } else {
-                self.suppressed_streak = 0;
-            }
             let Some(geometry) = geometry() else {
                 self.geometry_streak = self.geometry_streak.saturating_add(1);
                 // 任务栏布局短暂变化（展开托盘面板、Explorer 重排）时先保持原样，连续两轮失败才隐藏。
-                if self.geometry_streak >= SUPPRESS_STREAK {
+                if self.geometry_streak >= GEOMETRY_STREAK {
                     self.hide_with("geometry");
                 }
                 return;
@@ -1334,5 +1360,45 @@ mod tests {
         assert!(text.contains("40%"));
         assert!(!text.contains("后恢复"));
         assert!(!text.contains("原因未知"));
+    }
+
+    #[test]
+    fn cover_detection_tells_fullscreen_from_maximized() {
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let fullscreen = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        // 最大化窗口只覆盖工作区，不含任务栏，不算全屏。
+        let maximized = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let windowed = RECT {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        // 无边框全屏常把窗口略微画出屏幕外。
+        let overscan = RECT {
+            left: -8,
+            top: -8,
+            right: 1928,
+            bottom: 1088,
+        };
+        assert!(covers(&fullscreen, &monitor));
+        assert!(!covers(&maximized, &monitor));
+        assert!(!covers(&windowed, &monitor));
+        assert!(covers(&overscan, &monitor));
     }
 }

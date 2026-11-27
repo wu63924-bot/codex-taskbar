@@ -384,12 +384,13 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 | 左键 / 右键浮层 | `PostMessage(ACTION)`：左键 `refresh_now(source=taskbar)` 立即刷新，右键打开设置菜单 |
 | 悬停浮层 | `WM_MOUSEMOVE` 起 600 ms 定时器 → `PostMessage(HOVER, 1)`；`WM_MOUSELEAVE` → `PostMessage(HOVER, 0)` |
 
-隐藏条件：`SHAppBarMessage(ABM_GETSTATE)` 报告自动隐藏且 `Shell_TrayWnd` 不可见；`SHQueryUserNotificationState` 为 `QUNS_RUNNING_D3D_FULL_SCREEN` 或 `QUNS_PRESENTATION_MODE`（不含 `QUNS_BUSY`——该值覆盖开始菜单、任务视图、任务栏弹出层等普通交互，会误判为应隐藏）；几何识别失败；放置失败（`reason=place`）；绘制失败。抑制与几何识别失败各自连续两轮（约 10 秒）才隐藏，避免展开系统托盘面板等短暂状态造成闪烁。首次发生写 `taskbar_hidden reason=<固定分类>`，恢复后清零。手动刷新（浮层左键或菜单「立即刷新」）写 `refresh_requested source=taskbar|menu`。
+隐藏与销毁条件：`SHAppBarMessage(ABM_GETSTATE)` 报告自动隐藏且 `Shell_TrayWnd` 不可见；`SHQueryUserNotificationState` 为 `QUNS_RUNNING_D3D_FULL_SCREEN` 或 `QUNS_PRESENTATION_MODE`（不含 `QUNS_BUSY`，该值覆盖开始菜单、任务视图等普通交互）；前台窗口矩形完全覆盖其所在显示器（`covers()`，排除桌面与任务栏；最大化窗口只覆盖工作区，因此不触发），覆盖无边框全屏游戏、浏览器 F11 全屏与全屏视频。命中时不是隐藏而是销毁：`taskbar_sync()` 把 `state.taskbar` 置 `None`（`Drop` → `DestroyWindow`），释放分层窗口位图、字体与显存，退出全屏后按需重建。几何识别失败连续两轮（约 10 秒）才隐藏，避免布局抖动闪烁。首次发生写 `taskbar_hidden reason=suppressed|geometry|nodata|place|paint:<分类>`。手动刷新（浮层左键或菜单「立即刷新」）写 `refresh_requested source=taskbar|menu`。
 
 ### 16.6 回退与安全
 
 - 浮层创建失败：日志 `taskbar_attach_failed fallback=tray`，注册托盘图标兜底并保持重试；浮层恢复后自动移除兜底图标。
 - 托盘图标默认不注册：`update()` 只在 `state.tray_fallback` 为真（`Taskbar::attach` 失败）时才 `Shell_NotifyIconW(NIM_ADD)`，浮层恢复后立即 `NIM_DELETE`。`mode` 字段仅为兼容旧配置保留，不再影响行为。
+- 抑制期间不保留窗口：`taskbar_sync()` 先查 `taskbar::suppressed()`，命中即销毁 `Taskbar`，因此全屏期间浮层常驻开销为 0；实测抑制时工作集 14.80 MiB，正常显示 14.83 MiB。
 - 不新增网络请求：`taskbar_data` 只读 `Views`，与托盘共用同一份快照与缓存。
 - 主题：`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme`；读取失败按深色处理。
 - 悬停提示：使用自绘分层窗口 `CodexTaskbar.QuotaTip`（`WS_EX_TRANSPARENT`，不拦截输入）。浮层收到 `WM_MOUSEMOVE` 用 `SetTimer` 起 600 ms 延时、`WM_MOUSELEAVE` 收起，再通过 `taskbar::HOVER`（`WM_APP+4`）请宿主渲染 `details()` 文本。系统 tooltip 路径已移除：本机 comctl32 v5.82 上 `TTM_ADDTOOLW` 恒失败，保留窗口会在鼠标消息下崩在 comctl32（`0xc0000005`）。

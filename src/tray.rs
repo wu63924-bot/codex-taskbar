@@ -419,6 +419,15 @@ fn taskbar_data(views: &Views, settings: &crate::storage::Settings, now: u64) ->
 }
 /// 创建（必要时）并刷新任务栏浮层；创建失败时用托盘图标兜底，避免没有任何入口。
 fn taskbar_sync(hwnd: HWND, state: &mut State) {
+        // 全屏应用、全屏视频、演示模式或任务栏自动隐藏滑出时不保留浮层：直接销毁窗口，
+        // 可同时释放分层窗口位图、字体与显存占用，恢复后按需重建。
+        if crate::taskbar::suppressed() {
+            if state.taskbar.is_some() {
+                crate::storage::log("taskbar_hidden reason=suppressed");
+                state.taskbar = None;
+            }
+            return;
+        }
         // 浮层始终启用：托盘图标只在浮层创建失败时作为兜底入口出现。
         // owner 是任务栏，Explorer 重启会连带销毁 owned window，这里检测并重建。
         if let Some(taskbar) = &state.taskbar

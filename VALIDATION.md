@@ -94,6 +94,21 @@
 
 未验证：菜单项文本无法用 UIA 或 `GetMenu` 枚举（`#32768` 是系统菜单窗口），需目视确认；托盘兜底图标路径未实机触发（需要 `Taskbar::attach` 失败）。
 
+### 追加变更：全屏游戏与全屏视频时销毁浮层（2026-11-27）
+
+- 新增前台窗口全屏判定：`GetForegroundWindow` → `GetWindowRect` → `MonitorFromWindow` + `GetMonitorInfoW`，窗口矩形完全覆盖其所在显示器即视为全屏（`covers()`）；排除桌面 `Progman` 与 `Shell_TrayWnd`，最大化窗口只覆盖工作区因此不会误判。
+- 抑制命中时不再只是隐藏：`taskbar_sync()` 先调用 `taskbar::suppressed()`，命中即把 `state.taskbar` 置 `None`，`Drop` 销毁窗口并释放分层位图、字体与显存；退出全屏后按需重建。
+- 抑制不再需要连续两轮去抖（`SUPPRESS_STREAK` 删除，几何识别保留 `GEOMETRY_STREAK = 2`），浮层在 5 秒内消失。
+
+验证（构建 606,208 → 当前 606,208 字节，`cargo test` 74 项、Clippy、Release 通过）：
+
+- 用 WinForms 无边框窗体铺满 1920×1080 并强制前台（`AttachThreadInput` + `SetForegroundWindow`，普通 `SetForegroundWindow` 被前台锁定拒绝）：2 秒内 `CodexTaskbar.QuotaOverlay` 变为不存在（`overlay=0`），日志写 `taskbar_hidden reason=suppressed`。
+- 关闭该窗体后 2 秒内浮层重建（`overlay=526008`，266×22，43 种颜色）；前台恢复为普通 Chrome 窗口。
+- 内存：全屏抑制期间工作集 14.80 MiB / Private 2.80 MiB，正常显示 14.83 MiB / 2.86 MiB，浮层销毁后回落。
+- 最大化窗口不触发：前台 `Chrome_WidgetWin_1` 矩形 (481,222)-(1765,1019) 时浮层保持显示。
+
+未验证：真实独占全屏游戏与网页全屏视频未实机运行；Win+Tab 任务视图、开始菜单短暂全屏化时会被判定为全屏而短暂隐藏（可接受但未专门验证）。
+
 ### 未验证 / 未通过
 
 - 开始菜单、任务视图长时间停留时浮层是否保持可见（未逐项采样）。
