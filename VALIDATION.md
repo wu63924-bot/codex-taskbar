@@ -22,6 +22,13 @@
 
 标准验证（自绘提示最终构建 606,208 字节）：`cargo test` 73 项通过、`cargo clippy --all-targets -- -D warnings` 通过、`cargo build --release` 通过。
 
+### 追加变更：左键改为刷新（2026-11-27）
+
+- 浮层左键由「打开额度详情」改为「立即刷新」；详情入口移到右键菜单，位于「立即刷新」下方（菜单项 21 → 22，菜单高度 429 → 451 px）。
+- 实测：真实左键点击后日志出现 `refresh_requested source=taskbar`，不再弹对话框（`dialog=absent`）；菜单 dump 同时含「立即刷新」「额度详情」。
+- 已知限制：设置「完全透明」（`background_alpha = 0`）时窗口背景 alpha 为 0，鼠标落在文字空隙会穿透到 `Shell_TrayWnd`（`WindowFromPoint` 实测返回 `Shell_TrayWnd`），此时左键/右键需点在文字笔画上；把透明度调到 40% 以上即可整块可点。
+- 未验证：菜单项「额度详情」的真实鼠标点击（仅验证菜单项存在与 `DETAILS` 处理分支）。
+
 ### 本轮修复的缺陷
 
 1. tooltip 命中区只有 1×1 像素（`tool.rect` 创建后从未更新），除左上角单像素外永不触发悬停提示；同时 `TTM_ADDTOOLW` 在本机恒返回 0（注册失败）却仍保留 tooltip 窗口，鼠标移到浮层时进程在 `comctl32.dll` 内崩溃（异常 `0xc0000005`，偏移 `0x4912f`，Application Error 15:07:37）。

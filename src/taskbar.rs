@@ -48,15 +48,15 @@ const MIN_WIDTH: i32 = 48;
 /// 宿主可执行的动作。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
-    /// 左键：打开详细额度信息。
-    Details,
+    /// 左键：立即刷新额度。
+    Refresh,
     /// 右键：打开设置菜单。
     Menu,
 }
 
 pub fn action(wparam: usize) -> Option<Action> {
     match wparam {
-        1 => Some(Action::Details),
+        1 => Some(Action::Refresh),
         2 => Some(Action::Menu),
         _ => None,
     }
@@ -1278,6 +1278,15 @@ mod tests {
         let custom = palette(false, &custom_settings);
         assert_eq!(custom.good, 0x0030_2010);
         assert_eq!(custom.good, custom.warn);
+    }
+
+    #[test]
+    fn click_actions_map_to_refresh_and_menu() {
+        // 左键=刷新、右键=菜单；其它 wparam 一律忽略。
+        assert_eq!(action(1), Some(Action::Refresh));
+        assert_eq!(action(2), Some(Action::Menu));
+        assert_eq!(action(0), None);
+        assert_eq!(action(3), None);
     }
 
     #[test]

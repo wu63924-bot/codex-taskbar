@@ -59,6 +59,7 @@ P3 代码与离线验证已完成；本机 `OPENCODE_API_KEY` 请求返回 401�
 - 2026-11-27 P5-V 缺陷修复：`update_tooltip` 按客户区发送 `TTM_NEWTOOLRECTW`（原命中区仅 1×1，悬停几乎不触发）；`TTM_ADDTOOLW` 返回值检查，失败记 `taskbar_tooltip_unavailable` 并销毁 tooltip（原失败后鼠标移到浮层会崩在 `comctl32.dll`）
 - 2026-11-27 P5-V 悬停提示改为自绘：新增 `CodexTaskbar.QuotaTip` 分层窗口（`paint_tip`，多行同色文本，优先贴浮层上方），浮层 `WM_MOUSEMOVE` 起 600 ms 定时器、`WM_MOUSELEAVE` 收起；宿主新增 `taskbar::HOVER` 消息；系统 tooltip 路径已移除。实测 295×148、移开即隐藏
 - 2026-11-27 P5-V Explorer 重启验证：`taskkill /f /im explorer` 后浮层 HWND 不变、期间记 `taskbar_hidden reason=suppressed`、恢复后按新布局重新居中
+- 2026-11-27 交互调整：浮层左键改为立即刷新（`Action::Refresh` → `refresh_now(state, "taskbar")`），详情入口移到右键菜单「立即刷新」下方的新项「额度详情」（`DETAILS`=106）；新增日志分类 `refresh_requested source=taskbar|menu`
 - 2026-11-27 P5-V 新增只读探针 `examples\tip-probe.rs`（复现 `TTM_ADDTOOLW` 返回值与 `InitCommonControlsEx` 行为），不进入交付物
 详细记录见 `VALIDATION.md`、`PERFORMANCE.md`。
 
@@ -118,3 +119,5 @@ cargo clippy --all-targets -- -D warnings
 结果（P5 字号快捷项，2026-11-27）：`cargo test` 73 项通过（`TaskbarSettings::stepped` 的四档步进与边界断言并入既有设置测试）；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过（603,136 字节）。「字体大小」子菜单新增「增大字号」「减小字号」，到 10 号或 16 号时对应项置灰；菜单项的真实鼠标点击未做自动化验证。
 
 结果（P5-V，2026-11-27，基线 `a898388`）：`cargo test` 73 项通过；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过（自绘提示最终构建 606,208 字节）。实机验证定位（居左 348 / 居中 1034 / 居右 1721）、字号 10/12/14/16（304×19 / 347×22 / 350×25 / 390×25）、简洁 235×25、彩色开关、模式切换、命中 30/30、左键详情（对话框 279×275）、右键菜单 21 项结构与勾选态、菜单选择生效、自绘悬停提示（295×148，贴在浮层上方，移开即隐藏）、Explorer 重启后浮层 HWND 不变并重新居中。修复两处缺陷：tooltip 命中区仅 1×1；`TTM_ADDTOOLW` 失败后保留 tooltip 导致鼠标移动时崩在 `comctl32.dll`（0xc0000005）。本机系统 tooltip 无法注册，悬停提示已改为自绘并移除系统 tooltip 路径。`dist\codex-taskbar.exe` 未替换；自动隐藏、全屏、睡眠唤醒未执行。
+
+结果（左键改为刷新，2026-11-27）：`cargo test` 74 项通过（新增 `click_actions_map_to_refresh_and_menu`）；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过（606,208 字节）。真实左键点击后日志记 `refresh_requested source=taskbar`、不再弹对话框；右键菜单含「立即刷新」「额度详情」，菜单高度 429→451。已知限制：`background_alpha = 0`（完全透明）时窗口背景 alpha 为 0，鼠标落在文字空隙会穿透到 `Shell_TrayWnd`。

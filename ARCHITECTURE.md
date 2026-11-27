@@ -379,10 +379,10 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 | `TaskbarCreated`（Explorer 重启） | 重建托盘图标并 `taskbar_sync()` |
 | `WM_SETTINGCHANGE` / `WM_DISPLAYCHANGE` / `WM_DPICHANGED` | 重算几何、主题与字号 |
 | 定时器 5（5000 ms） | 兜底校验几何、自动隐藏与全屏状态；签名不变则不重绘 |
-| 左键 / 右键浮层 | `PostMessage(ACTION)` → 详情消息框 / 复用托盘菜单 |
+| 左键 / 右键浮层 | `PostMessage(ACTION)`：左键 `refresh_now(source=taskbar)` 立即刷新，右键复用托盘菜单 |
 | 悬停浮层 | `WM_MOUSEMOVE` 起 600 ms 定时器 → `PostMessage(HOVER, 1)`；`WM_MOUSELEAVE` → `PostMessage(HOVER, 0)` |
 
-隐藏条件：`SHAppBarMessage(ABM_GETSTATE)` 报告自动隐藏且 `Shell_TrayWnd` 不可见；`SHQueryUserNotificationState` 为 `QUNS_BUSY`/全屏/演示；几何识别失败；绘制失败。首次发生写 `taskbar_hidden reason=<固定分类>`，恢复后清零。
+隐藏条件：`SHAppBarMessage(ABM_GETSTATE)` 报告自动隐藏且 `Shell_TrayWnd` 不可见；`SHQueryUserNotificationState` 为 `QUNS_BUSY`/全屏/演示；几何识别失败；绘制失败。首次发生写 `taskbar_hidden reason=<固定分类>`，恢复后清零。手动刷新（浮层左键或菜单「立即刷新」）写 `refresh_requested source=taskbar|menu`。
 
 ### 16.6 回退与安全
 

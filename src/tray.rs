@@ -29,6 +29,7 @@ const STARTUP: usize = 101;
 const NOTIFICATIONS: usize = 102;
 const ABOUT: usize = 103;
 const EXIT: usize = 104;
+const DETAILS: usize = 106;
 const ENABLE_OPENCODE: usize = 105;
 /// 图标窗口选项的菜单标识：每平台预留 10 个位置，顺序同 `supported_windows`。
 const WINDOW_CODEX: usize = 120;
@@ -453,6 +454,14 @@ unsafe fn apply_taskbar(hwnd: HWND, state: &mut State, next: crate::storage::Set
         }
     }
 }
+/// 触发一次额度刷新；菜单「立即刷新」与浮层左键共用同一入口。
+fn refresh_now(state: &State, source: &str) {
+    crate::storage::log(&format!("refresh_requested source={source}"));
+    if let Some(w) = &state.worker {
+        w.control.refresh();
+    }
+}
+
 unsafe fn taskbar_details(hwnd: HWND, state: &State) {
     unsafe {
         let now = codex::now();
@@ -729,6 +738,7 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
             }
             append(m, 0, "", MF_SEPARATOR);
             append(m, REFRESH, "立即刷新", MF_STRING);
+            append(m, DETAILS, "额度详情", MF_STRING);
             append(
                 m,
                 STARTUP,
@@ -941,11 +951,8 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         let state = &mut *pointer;
         match selected {
-            REFRESH => {
-                if let Some(w) = &state.worker {
-                    w.control.refresh();
-                }
-            }
+            REFRESH => refresh_now(state, "menu"),
+            DETAILS => taskbar_details(hwnd, state),
             STARTUP => {
                 if let Err(e) = crate::startup::set(!crate::startup::enabled()) {
                     MessageBoxW(
@@ -1164,7 +1171,7 @@ unsafe extern "system" fn procedure(
             }
             crate::taskbar::ACTION => {
                 match crate::taskbar::action(wparam) {
-                    Some(crate::taskbar::Action::Details) => taskbar_details(hwnd, state),
+                    Some(crate::taskbar::Action::Refresh) => refresh_now(state, "taskbar"),
                     Some(crate::taskbar::Action::Menu) => menu(hwnd, p),
                     None => {}
                 }
