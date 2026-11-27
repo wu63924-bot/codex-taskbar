@@ -698,7 +698,7 @@ impl Taskbar {
                 return None;
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, owner as isize);
-            let tooltip = CreateWindowExW(
+            let mut tooltip = CreateWindowExW(
                 WS_EX_TOPMOST,
                 TOOLTIPS_CLASSW,
                 null(),
@@ -724,8 +724,15 @@ impl Taskbar {
                     right: 1,
                     bottom: 1,
                 };
-                SendMessageW(tooltip, TTM_ADDTOOLW, 0, &mut tool as *mut _ as isize);
-                SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, 320);
+                let added = SendMessageW(tooltip, TTM_ADDTOOLW, 0, &mut tool as *mut _ as isize);
+                if added == 0 {
+                    // 系统 tooltip 注册失败时直接弃用：保留窗口可能留下子类化残留，鼠标消息会崩溃。
+                    crate::storage::log("taskbar_tooltip_unavailable");
+                    DestroyWindow(tooltip);
+                    tooltip = null_mut();
+                } else {
+                    SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, 320);
+                }
             }
             Some(Self {
                 hwnd,
@@ -838,6 +845,17 @@ impl Taskbar {
                 0,
                 &mut tool as *mut _ as isize,
             );
+            // 命中区必须覆盖整个客户区：创建时只有 1×1，不扩展则几乎无法触发悬停提示。
+            let mut client: RECT = zeroed();
+            if GetClientRect(self.hwnd, &mut client) != 0 {
+                tool.rect = client;
+                SendMessageW(
+                    self.tooltip,
+                    TTM_NEWTOOLRECTW,
+                    1,
+                    &mut tool as *mut _ as isize,
+                );
+            }
         }
     }
 

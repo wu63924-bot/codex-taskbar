@@ -11,10 +11,10 @@
 | P2 | Provider 架构改造、Codex 迁移与行为等价验证 | 已完成，待用户批准 P3（2026-11-27） |
 | P3 | OpenCode Go 接入、多平台状态栏改造 | 代码完成；真实账户验收受阻（2026-11-27） |
 | P4 | 综合测试、性能优化、实机验收及打包 | 未开始 |
-| P5 | 任务栏额度浮层 | 代码完成；Win11 本机已验证，其余环境未验证（2026-11-27） |
+| P5 | 任务栏额度浮层 | P5-V 实机验收完成；2 处缺陷已修，tooltip 在本机不可用（2026-11-27） |
 
 ## 当前阶段
-P5 代码完成并在本机 Win11（build 26200）验证：任务栏中段浮层、字号/锚点/简洁模式、颜色分级与回退逻辑均已实测。Windows 10、副屏任务栏、五档 DPI、自动隐藏、全屏、睡眠唤醒、Explorer 重启仍属未验证项，需要实机确认视觉效果。
+P5-V 实机验收（Git 基线 `a898388`）已验证定位、字号四档、简洁模式、彩色开关、模式切换、命中测试、左键详情、右键菜单结构与我们修好的菜单选择链路；修复 tooltip 命中区仅 1×1 与 `TTM_ADDTOOLW` 失败后崩溃两处缺陷。本机 comctl32 v5.82 下 tooltip 注册恒失败，**悬停提示暂不可用**；自动隐藏、全屏、Explorer 重启、睡眠唤醒需用户配合，仍未验证。
 
 P3 代码与离线验证已完成；本机 `OPENCODE_API_KEY` 请求返回 401（key 不被接受），真实额度数值与控制台比对仍未**验证**，不宣称正式支持 OpenCode Go。P4 未开始。
 
@@ -55,6 +55,9 @@ P3 代码与离线验证已完成；本机 `OPENCODE_API_KEY` 请求返回 401�
 - 2026-11-27 P5 缺陷修复（均为实测定位）：GDI 文本绘制清零 alpha 导致命中穿透与异色；`DIB` 在 `UpdateLayeredWindow` 之前释放导致提交失败（`GetLastError=31`）；高度与宽度估算不足导致整帧被丢弃
 - 2026-11-27 P5 新增只读探针 `examples\taskbar-probe.rs`（任务栏结构 dump + 浮层可见性/命中验证），不进入交付物
 - 2026-11-27 P5 字号快捷项：`TaskbarSettings::stepped(up)` 在 10/12/14/16 之间逐档移动并保持边界，菜单新增「增大字号」「减小字号」
+- 2026-11-27 P5-V 实机验收：定位（居左 348 / 居中中心 1034 / 居右 1721）、字号 10/12/14/16（304×19 / 347×22 / 350×25 / 390×25）、简洁 235×25、彩色开关后文字色统一、模式切换、命中 30/30、左键详情对话框、右键菜单 21 项结构全部通过
+- 2026-11-27 P5-V 缺陷修复：`update_tooltip` 按客户区发送 `TTM_NEWTOOLRECTW`（原命中区仅 1×1，悬停几乎不触发）；`TTM_ADDTOOLW` 返回值检查，失败记 `taskbar_tooltip_unavailable` 并销毁 tooltip（原失败后鼠标移到浮层会崩在 `comctl32.dll`）
+- 2026-11-27 P5-V 新增只读探针 `examples\tip-probe.rs`（复现 `TTM_ADDTOOLW` 返回值与 `InitCommonControlsEx` 行为），不进入交付物
 详细记录见 `VALIDATION.md`、`PERFORMANCE.md`。
 
 ## 未验证（不能视为通过）
@@ -75,7 +78,7 @@ P3 代码与离线验证已完成；本机 `OPENCODE_API_KEY` 请求返回 401�
 - OpenCode 账户切换：缓存按 key 指纹隔离，切换后丢弃旧缓存只有单测覆盖，未做真实换 key
 - `NO_PROXY` 未实现：设置了该变量的用户仍会走代理
 - 任务栏浮层：Windows 10 实机、副屏任务栏（`Shell_SecondaryTrayWnd`）、五档 DPI、深浅主题切换、任务栏自动隐藏、全屏应用、睡眠唤醒后重定位、Explorer 重启后重建均未实机验证
-- 任务栏浮层悬停 Tooltip 与左键详情框的真实视觉未验收（已实现，未逐项确认）
+- 任务栏浮层悬停提示：本机 comctl32 v5.82 下 `TTM_ADDTOOLW` 恒返回失败，tooltip 已按设计弃用，悬停不显示任何提示（详见 `VALIDATION.md` P5-V 章）
 - 任务栏浮层长期运行的 GDI 对象与句柄增长仅做短时抽样
 
 ## 待办
@@ -83,7 +86,7 @@ P3 代码与离线验证已完成；本机 `OPENCODE_API_KEY` 请求返回 401�
 1. P3-V 收尾（需你先配置凭据）：在你本机设置 `OPENCODE_API_KEY` 并授权后，跑真实额度请求与官方控制台比对，据此决定是否正式支持 OpenCode Go；P4 再评估 DPAPI 凭据界面
 2. P4：真机验收（Win10、DPI/主题、睡眠唤醒、断网恢复、登录自启动）、`measure.ps1` 长期资源采样、打包与文档同步
 3. P4 前需用户确认：是否把 OpenCode Go 列为正式支持平台（依赖真实账户验收结果）
-4. P5 实机验收：任务栏自动隐藏、全屏应用、睡眠唤醒、Explorer 重启、副屏任务栏、五档 DPI、深浅主题、悬停 Tooltip 与左键详情视觉
+4. P5 剩余实机验收（需你配合或授权）：任务栏自动隐藏、全屏应用、睡眠唤醒、Explorer 重启、副屏任务栏、五档 DPI、深浅主题切换、悬停提示（tooltip 本机不可用，待决定是否自绘）、透明度目视确认
 
 ## 已知问题与风险
 
@@ -111,3 +114,5 @@ cargo clippy --all-targets -- -D warnings
 结果（P5，2026-11-27）：`cargo test` 73 项通过（新增任务栏布局、额度分级、设置合法化、平台顺序与占位 4 组）；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过（602,112 字节）；`tools\test-rpc.ps1` 13/13、`test-tray.ps1`（注册与单实例，未重启 Explorer）、`test-recovery.ps1`、`test-interaction.ps1`（正常退出 7 ms）、`test-opencode.ps1`（阻塞 24 秒 + 独立退避 + 阻塞中退出）全部通过。任务栏浮层在 Win11 26200 实测：居中 312×22（12 号）、388×28（16 号）、居左 274×19（10 号）、简洁居右 212×22，均落在空白带 348–1721 内；`dist\codex-taskbar.exe` 未被替换。真实 OpenCode 额度请求仍为 401，账户验收未完成。
 
 结果（P5 字号快捷项，2026-11-27）：`cargo test` 73 项通过（`TaskbarSettings::stepped` 的四档步进与边界断言并入既有设置测试）；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过（603,136 字节）。「字体大小」子菜单新增「增大字号」「减小字号」，到 10 号或 16 号时对应项置灰；菜单项的真实鼠标点击未做自动化验证。
+
+结果（P5-V，2026-11-27，基线 `a898388`）：`cargo test` 73 项通过；`cargo clippy --all-targets -- -D warnings` 通过；`cargo build --release` 通过（603,136 字节）。实机验证定位（居左 348 / 居中 1034 / 居右 1721）、字号 10/12/14/16（304×19 / 347×22 / 350×25 / 390×25）、简洁 235×25、彩色开关、模式切换、命中 30/30、左键详情、「额度详情」对话框 279×275、右键菜单 21 项结构与勾选态、菜单选择生效。修复两处缺陷：tooltip 命中区仅 1×1；`TTM_ADDTOOLW` 失败后保留 tooltip 导致鼠标移动时崩在 `comctl32.dll`（0xc0000005）。本机 tooltip 注册恒失败，悬停提示暂不可用。`dist\codex-taskbar.exe` 未替换；自动隐藏、全屏、Explorer 重启、睡眠唤醒未执行，等待你配合。

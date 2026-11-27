@@ -389,6 +389,7 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 - 「仅任务栏」模式下若浮层当前不可见（空间不足、全屏、自动隐藏），仍注册托盘图标作为操作入口；浮层重新可见后才移除图标。
 - 不新增网络请求：`taskbar_data` 只读 `Views`，与托盘共用同一份快照与缓存。
 - 主题：`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme`；读取失败按深色处理。
+- 悬停提示：命中区每次同步按客户区发 `TTM_NEWTOOLRECTW`（创建时的 1×1 会导致几乎无法触发）；`TTM_ADDTOOLW` 失败时记 `taskbar_tooltip_unavailable` 并销毁 tooltip 窗口，不保留子类化残留（本机 comctl32 v5.82 上该调用恒失败，残留会在鼠标消息下崩溃）。
 
 ### 16.7 设置模型（`storage::TaskbarSettings`）
 
