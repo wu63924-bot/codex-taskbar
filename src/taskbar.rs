@@ -382,6 +382,24 @@ fn place(geometry: &Geometry, width: i32, height: i32, settings: &TaskbarSetting
     })
 }
 
+/// 在空白带内确定窗口位置：首次按设置锚点，之后保持上次位置，仅在越界时做最小位移。
+fn placement(
+    geometry: &Geometry,
+    width: i32,
+    height: i32,
+    settings: &TaskbarSettings,
+    locked_x: &mut Option<i32>,
+) -> Option<RECT> {
+    let initial = place(geometry, width, height, settings)?;
+    let (left, right) = geometry.band;
+    let width = initial.right - initial.left;
+    // 基准位置只在首次（或用户改过显示位置）时写入；被挤压时的位移不回写，
+    // 这样空白带恢复后浮层回到原位，而不是一路挪走不回来。
+    let base = *locked_x.get_or_insert(initial.left);
+    let x = base.clamp(left, right - width);
+    Some(RECT { left: x, ..initial })
+}
+
 fn font_px(settings: &TaskbarSettings) -> i32 {
     i32::from(settings.font_size())
 }
@@ -977,7 +995,12 @@ impl Taskbar {
     }
 
     /// 依据当前额度与设置刷新浮层。任何失败都退化为隐藏。
-    pub fn sync(&mut self, data: &[PlatformData], settings: &TaskbarSettings) {
+    pub fn sync(
+        &mut self,
+        data: &[PlatformData],
+        settings: &TaskbarSettings,
+        locked_x: &mut Option<i32>,
+    ) {
         if data.is_empty() {
             self.hide_with("nodata");
             return;
@@ -1016,7 +1039,7 @@ impl Taskbar {
                 + 2 * scale(PAD_X, dpi);
             let mut width = estimate.max(scale(MIN_WIDTH, dpi));
             for _ in 0..3 {
-                let Some(rect) = place(&geometry, width, height, settings) else {
+                let Some(rect) = placement(&geometry, width, height, settings, locked_x) else {
                     self.hide_with("place");
                     return;
                 };
@@ -1400,5 +1423,40 @@ mod tests {
         assert!(!covers(&maximized, &monitor));
         assert!(!covers(&windowed, &monitor));
         assert!(covers(&overscan, &monitor));
+    }
+
+    #[test]
+    fn placement_keeps_position_until_it_would_overflow() {
+        let settings = TaskbarSettings {
+            anchor: "center".into(),
+            ..Default::default()
+        };
+        let geometry = |band: (i32, i32)| Geometry {
+            taskbar: RECT {
+                left: 0,
+                top: 1040,
+                right: 1920,
+                bottom: 1080,
+            },
+            band,
+            dpi: 96,
+        };
+        let mut locked = None;
+        let first = placement(&geometry((348, 1705)), 200, 22, &settings, &mut locked).unwrap();
+        assert_eq!(first.left, 348 + (1705 - 348 - 200) / 2);
+        // 任务按钮区变宽、空白带左界右移：浮层位置保持不变。
+        let again = placement(&geometry((500, 1705)), 200, 22, &settings, &mut locked).unwrap();
+        assert_eq!(again.left, first.left);
+        // 左界越过浮层左边缘：只做最小位移。
+        let moved = placement(&geometry((1000, 1705)), 200, 22, &settings, &mut locked).unwrap();
+        assert_eq!(moved.left, 1000);
+        // 宽度变大时保持左边缘，直到右边缘越界才左移。
+        locked = Some(1000);
+        let wider = placement(&geometry((1000, 1705)), 400, 22, &settings, &mut locked).unwrap();
+        assert_eq!(wider.left, 1000);
+        locked = Some(1000);
+        let overflow = placement(&geometry((1000, 1705)), 800, 22, &settings, &mut locked).unwrap();
+        // 宽度超过空白带时先被夹取到可用宽度，左边缘仍保持 1000。
+        assert_eq!(overflow.left, 1000);
     }
 }

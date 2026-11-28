@@ -454,7 +454,7 @@ fn taskbar_sync(hwnd: HWND, state: &mut State) {
         let now = codex::now();
         let data = taskbar_data(&state.views, &state.settings, now);
         if let Some(taskbar) = &mut state.taskbar {
-            taskbar.sync(&data, &state.settings.taskbar);
+            taskbar.sync(&data, &state.settings.taskbar, &mut state.taskbar_x);
         }
 }
 /// 任务栏设置变更：保存后重建或刷新浮层。
@@ -503,6 +503,8 @@ struct State {
     notice_period: Option<i64>,
     notice_mask: u8,
     taskbar: Option<Taskbar>,
+    /// 浮层上次的横向位置：内存中保留，跨窗口重建不跳回居中。
+    taskbar_x: Option<i32>,
     /// 浮层创建失败时是否已降级为托盘图标（仅作为兜底入口，不作为常规模式）。
     tray_fallback: bool,
 }
@@ -988,6 +990,8 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
                 }
             }
             TASKBAR_LEFT | TASKBAR_CENTER | TASKBAR_RIGHT => {
+                // 用户显式改了显示位置：重新按锚点计算。
+                state.taskbar_x = None;
                 let mut next = state.settings.clone();
                 next.taskbar.anchor = match selected {
                     TASKBAR_LEFT => "left",
@@ -1243,6 +1247,8 @@ pub fn run(smoke: bool) -> Result<(), String> {
             notice_period: None,
             notice_mask: 0,
             taskbar: None,
+            // 浮层横向位置在内存里跨重建保留：退出全屏或 Explorer 重启后不跳回居中。
+            taskbar_x: None,
             tray_fallback: false,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state) as *mut State as isize);

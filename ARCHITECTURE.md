@@ -361,7 +361,7 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 2. 遍历直接子窗口与一层嵌套：`ReBarWindow32`/`Start`/`TrayDummySearchControl` 的右缘作为左禁区，`TrayNotifyWnd` 的左缘作为右禁区，两者之间即空白带。
 3. DPI 用 `GetDpiForMonitor(MDT_EFFECTIVE_DPI)`；进程为 Per-Monitor V2，坐标全部为物理像素，只有「设置值 → 物理值」走 `scale()`。
 4. 实测（Win11 26200，1920×1080，96 DPI）：`ReBarWindow32` 40–348、`TrayNotifyWnd` 1721–1920 → 空白带 348–1721（1373 px）。
-5. 锚点 `left`/`center`/`right` + `offset_px`，结果夹取到空白带内；空白带窄于 `MIN_WIDTH` 时隐藏。
+5. 锚点 `left`/`center`/`right` + `offset_px` 只决定**首次**定位：算出基准 `x` 存入 `State.taskbar_x`，之后每轮仅把它 `clamp` 到当前空白带，不再重新居中；被任务按钮挤压时临时让位，空白带恢复后回到基准。用户改「显示位置」时清空基准重算。实测打开计算器后空白带左界 348→378，浮层左边缘保持 903 不变。
 6. 浮层 `CreateWindowExW` 的 owner 传 `FindWindowW("Shell_TrayWnd")`（找不到才传空）：owned window 永远在 owner 之上，实测点击任务栏后不再被 `Shell_TrayWnd` 压到下层（此前 `GW_HWNDPREV` 会变成 `Shell_TrayWnd`，屏幕上只剩任务栏背景）。代价是 Explorer 重启会连带销毁 owned window，因此 `taskbar_sync()` 每轮用 `Taskbar::alive()` 检查并重建。
 
 ### 16.4 绘制与 alpha
