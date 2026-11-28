@@ -95,7 +95,7 @@ cargo build --release
 |---|---|---|
 | S | 改文档、调文案、单文件小修、明确的一行修复 | 主 Agent 独立完成，不委派 |
 | M | 多文件普通功能、局部逻辑调整、方案已明确的修复 | 主 Agent 实现与测试，按风险最多选 1 个子 Agent |
-| L | 根因不明、涉及 `codex.rs`/`worker.rs`/`tray.rs` 交互、反复修复失败、重要回归风险 | architect → 主 Agent 实现与测试 → reviewer → 验收 |
+| L | 根因不明、涉及 `codex.rs`/`worker.rs`/`tray.rs` 交互、认证或隐私行为发生实质性变化、反复修复失败、重要回归风险 | architect → 主 Agent 实现与测试 → reviewer → 验收 |
 
 动手前用一句话说明分级理由。证据不足、拿不准等级时按 S 处理，先自行查证再决定是否升级。
 
