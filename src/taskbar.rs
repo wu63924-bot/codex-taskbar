@@ -397,7 +397,12 @@ fn placement(
     // 这样空白带恢复后浮层回到原位，而不是一路挪走不回来。
     let base = *locked_x.get_or_insert(initial.left);
     let x = base.clamp(left, right - width);
-    Some(RECT { left: x, ..initial })
+    // right 必须跟着 x 一起平移：只改 left 会把宽度压窄，文字随之被裁。
+    Some(RECT {
+        left: x,
+        right: x + width,
+        ..initial
+    })
 }
 
 fn font_px(settings: &TaskbarSettings) -> i32 {
@@ -571,21 +576,14 @@ unsafe fn paint(
         let mut line_height = 0;
         for cell in cells {
             let text = wide(&cell.text);
-            let mut probe = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            DrawTextW(
-                hdc.0,
-                text.as_ptr(),
-                text.len() as i32 - 1,
-                &mut probe,
-                DT_SINGLELINE | DT_CALCRECT,
-            );
-            widths.push(probe.right - probe.left);
-            line_height = line_height.max(probe.bottom - probe.top);
+            // 用与 TextOutW 同一套 advance 度量取宽度，DrawTextW(DT_CALCRECT) 会偏小，
+            // 导致按它算出的窗口装不下文字而两侧被裁。
+            let mut extent: SIZE = zeroed();
+            if GetTextExtentPoint32W(hdc.0, text.as_ptr(), text.len() as i32 - 1, &mut extent) == 0 {
+                return Err("measure");
+            }
+            widths.push(extent.cx);
+            line_height = line_height.max(extent.cy);
         }
         let dpi = GetDpiForWindow(hwnd).max(96);
         let gaps: Vec<i32> = cells
@@ -663,6 +661,10 @@ unsafe fn paint(
             &function,
             ULW_ALPHA,
         ) != 0;
+        // 诊断：文字实测宽度超过窗口宽度时必然裁切，只记录数值。
+        if total > width {
+            crate::storage::log(&format!("paint_overflow total={total} width={width}"));
+        }
         // DIB 与字体必须在提交后才释放：提前解选会让 UpdateLayeredWindow 读到空位图。
         drop(font);
         drop(dib);
@@ -917,6 +919,8 @@ pub struct Taskbar {
     geometry_streak: u32,
     /// 上次成功提交帧的时刻：内容未变时也按间隔重绘，避免表面丢失后永久空白。
     painted_at: Option<Instant>,
+    /// 上次实测的内容宽度（不含左右留白）：下一轮据此从足够宽开始，避免闪一帧裁切。
+    measured: Option<i32>,
 }
 
 impl Taskbar {
@@ -985,6 +989,7 @@ impl Taskbar {
                 hidden_streak: 0,
                 geometry_streak: 0,
                 painted_at: None,
+                measured: None,
             })
         }
     }
@@ -1031,13 +1036,14 @@ impl Taskbar {
                     let text: i32 = cell
                         .text
                         .chars()
-                        .map(|c| if c.is_ascii() { font * 6 / 10 } else { font })
+                        .map(|c| if c.is_ascii() { font * 7 / 10 } else { font })
                         .sum();
                     text + scale(cell.gap, dpi)
                 })
                 .sum::<i32>()
                 + 2 * scale(PAD_X, dpi);
-            let mut width = estimate.max(scale(MIN_WIDTH, dpi));
+            let previous = self.measured.unwrap_or(0) + 2 * scale(PAD_X, dpi);
+            let mut width = estimate.max(previous).max(scale(MIN_WIDTH, dpi));
             for _ in 0..3 {
                 let Some(rect) = placement(&geometry, width, height, settings, locked_x) else {
                     self.hide_with("place");
@@ -1076,6 +1082,8 @@ impl Taskbar {
                 self.hidden_streak = 0;
                 self.signature = signature;
                 self.painted_at = Some(Instant::now());
+                // 记住实测内容宽度：下一轮从足够宽开始，避免先缩后扩时闪一帧裁切。
+                self.measured = Some(content);
                 if !self.visible {
                     ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                     self.visible = true;
@@ -1084,13 +1092,15 @@ impl Taskbar {
                 let band = geometry.band.1 - geometry.band.0;
                 let target = (content + 2 * scale(PAD_X, dpi)).clamp(scale(MIN_WIDTH, dpi), band);
                 let needed = (line + 2 * scale(PAD_Y, dpi))
+                    .max(font * 3 / 2 + 4)
                     .min(geometry.taskbar.bottom - geometry.taskbar.top)
                     .max(scale(font, dpi));
-                if target <= width && needed <= height && rect.right - rect.left == width {
+                // 收敛到实测值：宁可多跑一轮，也不让窗口在一帧里装不下文字。
+                if target == width && needed == height && rect.right - rect.left == width {
                     break;
                 }
-                width = width.max(target);
-                height = height.max(needed);
+                width = target;
+                height = needed;
                 self.signature = 0;
             }
         }
@@ -1447,9 +1457,12 @@ mod tests {
         // 任务按钮区变宽、空白带左界右移：浮层位置保持不变。
         let again = placement(&geometry((500, 1705)), 200, 22, &settings, &mut locked).unwrap();
         assert_eq!(again.left, first.left);
+        assert_eq!(again.right - again.left, 200);
         // 左界越过浮层左边缘：只做最小位移。
         let moved = placement(&geometry((1000, 1705)), 200, 22, &settings, &mut locked).unwrap();
         assert_eq!(moved.left, 1000);
+        // 宽度必须与传入的目标宽度一致：只平移 left 会把窗口压窄导致裁字。
+        assert_eq!(moved.right - moved.left, 200);
         // 宽度变大时保持左边缘，直到右边缘越界才左移。
         locked = Some(1000);
         let wider = placement(&geometry((1000, 1705)), 400, 22, &settings, &mut locked).unwrap();

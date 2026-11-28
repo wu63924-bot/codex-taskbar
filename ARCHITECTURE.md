@@ -371,7 +371,7 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 - DIB 与字体必须在 `UpdateLayeredWindow` **之后**释放：提前解选会让提交读到空位图，`GetLastError()` 返回 31。
 - `ANTIALIASED_QUALITY` 保证灰度抗锯齿（ClearType 会写入亚像素分量，破坏单通道覆盖率）。
 - 变更签名（文本 + 矩形 + alpha + 调色板哈希）相同且已可见时跳过重绘，但**最多跳过 `REPAINT_AFTER`（5 秒）**：超时后强制重绘并重新 `SetWindowPos(HWND_TOPMOST)`，用于从 DWM 丢弃表面或 Z 序被动变化中恢复。
-- 首轮按字符类型估算宽度，`paint()` 返回实测文本宽度与行高后按 `content + 2×PAD_X`（夹取到空白带宽）与 `line + 2×PAD_Y` 校正并重绘一次，避免字数多的帧被裁切。
+- 宽度测量用 `GetTextExtentPoint32W`（与 `TextOutW` 同一 advance），`DrawTextW(DT_CALCRECT)` 偏小会导致裁字。`sync()` 用 `content + 2×PAD_X` 与 `line + 2×PAD_Y` 收敛：`Taskbar.measured` 记住上一帧实测宽度，下一轮直接从足够宽起步，避免先缩后扩闪一帧裁切；每轮循环最多 3 次，直到目标宽度/高度与实际窗口一致。
 
 ### 16.5 事件与兜底
 

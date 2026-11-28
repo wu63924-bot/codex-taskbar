@@ -122,6 +122,20 @@
 
 未验证：切换分辨率/显示器后基准已不在新空白带内时只做夹取、不会自动回到居中；需手动切一次「显示位置」重置。
 
+### 追加修复：浮层左右文字被裁切（2026-11-28）
+
+现象：文字两端被切掉（`Go` 显示成 `io`、末尾 `%` 缺失），打开部分软件后更明显。
+
+三处根因，逐条实测确认：
+
+1. `placement()` 锁定基准 `x` 后只改 `left`，仍沿用按新宽度算出的 `right`，窗口被压窄（日志 `taskbar_set want=266 now=256`）。改为 `right = x + width`。
+2. `paint()` 用 `DrawTextW(DT_CALCRECT)` 测宽，比 `TextOutW` 的实际 advance 偏小；换成同源的 `GetTextExtentPoint32W`，行高也取它返回的 `cy`。
+3. 每轮 `sync()` 都从字符估算宽度起步，先缩后扩会提交一帧裁切画面，5 秒心跳反复重放。新增 `Taskbar.measured` 记住实测内容宽度，下一轮从足够宽开始；估算系数 `0.6×font` → `0.7×font`，冷启动首帧也不再裁切。
+
+验证：`cargo test` 75 项（`placement_keeps_position_until_it_would_overflow` 增加宽度断言 `right - left`）、Clippy、Release 606,208 字节。实测冷启动与 12 秒稳态均无 `paint_overflow` 记录；浮层 266×22、57 种颜色（修复前 256 宽、42 种）；打开计算器后左边缘 893 与宽度 266 均不变。
+
+仍保留 `paint_overflow total=… width=…` 日志作为异常诊断（正常应为 0 条）。
+
 ### 未验证 / 未通过
 
 - 开始菜单、任务视图长时间停留时浮层是否保持可见（未逐项采样）。
