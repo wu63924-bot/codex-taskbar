@@ -34,6 +34,10 @@ use windows_sys::Win32::{
 pub const ACTION: u32 = WM_APP + 3;
 /// 宿主消息：`wparam` 为 1 请求显示悬停提示，为 0 请求关闭。
 pub const HOVER: u32 = WM_APP + 4;
+/// 浮层自身位置/z 序被系统改动后向宿主投递的消息：请求立刻补一帧。
+pub const RELIFT: u32 = WM_APP + 6;
+/// 补帧节流：刚提交过的帧不重复补，避免自己 `SetWindowPos` 触发的通知形成循环。
+const RELIFT_THROTTLE: Duration = Duration::from_millis(200);
 /// 悬停提示窗口类名、定时器标识与触发延时（毫秒）。
 const TIP_CLASS: &str = "CodexTaskbar.QuotaTip";
 const TIP_TIMER: usize = 1;
@@ -42,6 +46,7 @@ const TIP_DELAY_MS: u32 = 600;
 const GEOMETRY_STREAK: u32 = 2;
 /// 即使内容未变也强制重绘的间隔：分层窗口表面可能被 DWM 丢弃，丢失后不重绘会永久空白。
 const REPAINT_AFTER: Duration = Duration::from_secs(5);
+
 /// 浮层窗口类名，同时供探测脚本识别。
 pub const CLASS: &str = "CodexTaskbar.QuotaOverlay";
 /// 内容区左右留白与上下留白（逻辑像素）。
@@ -505,6 +510,83 @@ impl Drop for Font {
     }
 }
 
+/// 屏幕上浮层矩形内是否只剩一种颜色。分层表面被 DWM 丢弃后窗口整块变透明，
+/// 读回就只剩任务栏底色；`None` 表示读回失败，调用方不做判断。
+fn displayed_blank(rect: &RECT) -> Option<bool> {
+    unsafe {
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return None;
+        }
+        let hdc = CreateCompatibleDC(screen);
+        let blank = if hdc.is_null() {
+            None
+        } else {
+            let dc = MemDc(hdc);
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = width;
+            info.bmiHeader.biHeight = -height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits: *mut std::ffi::c_void = null_mut();
+            let bitmap = CreateDIBSection(dc.0, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                None
+            } else {
+                let dib = Dib {
+                    handle: bitmap,
+                    previous: SelectObject(dc.0, bitmap),
+                    hdc: dc.0,
+                };
+                let copied = BitBlt(dc.0, 0, 0, width, height, screen, rect.left, rect.top, SRCCOPY) != 0;
+                let blank = copied.then(|| {
+                    let pixels =
+                        std::slice::from_raw_parts(bits as *const u32, (width * height) as usize);
+                    let first = pixels[0];
+                    pixels.iter().all(|pixel| *pixel == first)
+                });
+                drop(dib);
+                blank
+            }
+        };
+        ReleaseDC(null_mut(), screen);
+        blank
+    }
+}
+
+/// 浮层上方是否有可见窗口与它相交：任务栏弹出层等合法遮挡时不做空白自检，避免误报。
+fn covered_above(hwnd: HWND) -> bool {
+    unsafe {
+        let mut own: RECT = zeroed();
+        if GetWindowRect(hwnd, &mut own) == 0 {
+            return true;
+        }
+        let mut above = GetWindow(hwnd, GW_HWNDPREV);
+        for _ in 0..8 {
+            if above.is_null() {
+                return false;
+            }
+            let mut rect: RECT = zeroed();
+            if IsWindowVisible(above) != 0
+                && GetWindowRect(above, &mut rect) != 0
+                && rect.left < own.right
+                && rect.right > own.left
+                && rect.top < own.bottom
+                && rect.bottom > own.top
+            {
+                return true;
+            }
+            above = GetWindow(above, GW_HWNDPREV);
+        }
+        true
+    }
+}
 /// 绘制一帧并提交到分层窗口。返回提交是否成功。
 unsafe fn paint(
     hwnd: HWND,
@@ -901,6 +983,15 @@ unsafe extern "system" fn procedure(
                 }
                 0
             }
+            WM_WINDOWPOSCHANGED => {
+                // 位置、尺寸或 z 序变化后 DWM 可能丢弃分层表面（窗口仍可见但整块变透明）。
+                // 通知交回宿主统一处理：只有真正需要时才补帧。
+                let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+                if !owner.is_null() {
+                    PostMessageW(owner, RELIFT, 0, 0);
+                }
+                0
+            }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
     }
@@ -998,6 +1089,17 @@ impl Taskbar {
     pub fn alive(&self) -> bool {
         unsafe { IsWindow(self.hwnd) != 0 }
     }
+    /// 让下一次 `sync` 必定重绘：分层表面在窗口被遮挡、置顶或任务栏重排后可能被 DWM 丢弃，
+    /// 丢弃后只有重新 `UpdateLayeredWindow` 才会恢复，仅改 z 序不会。
+    pub fn invalidate(&mut self) {
+        self.painted_at = None;
+    }
+    /// 是否需要在 z 序变化后立刻补帧：刚提交过的帧不重复补，避免自己 `SetWindowPos`
+    /// 触发的 `WM_WINDOWPOSCHANGED` 形成重绘循环。
+    pub fn needs_repaint(&self) -> bool {
+        self.visible && self.painted_at.is_none_or(|at| at.elapsed() >= RELIFT_THROTTLE)
+    }
+
 
     /// 依据当前额度与设置刷新浮层。任何失败都退化为隐藏。
     pub fn sync(
@@ -1044,6 +1146,8 @@ impl Taskbar {
                 + 2 * scale(PAD_X, dpi);
             let previous = self.measured.unwrap_or(0) + 2 * scale(PAD_X, dpi);
             let mut width = estimate.max(previous).max(scale(MIN_WIDTH, dpi));
+            // 每轮只做一次自检：确认上一帧在屏幕上真的有内容。
+            let mut audited = false;
             for _ in 0..3 {
                 let Some(rect) = placement(&geometry, width, height, settings, locked_x) else {
                     self.hide_with("place");
@@ -1058,6 +1162,17 @@ impl Taskbar {
                 // 内容未变也按固定间隔重绘：DWM 可能丢弃分层窗口表面，丢后不重绘就永久空白；
                 // 顺带用 HWND_TOPMOST 把窗口重新提到 topmost 组顶，避免被任务栏弹出层压住。
                 let stale = self.painted_at.is_none_or(|at| at.elapsed() >= REPAINT_AFTER);
+                // 自检：分层表面可能已被 DWM 丢弃（窗口仍可见但整块透明）。这里在本轮重绘前
+                // 读回屏幕，确认上一帧确实有内容；发现空白就记一条固定分类，便于事后定位。
+                if stale && !audited {
+                    audited = true;
+                    if self.painted_at.is_some()
+                        && !covered_above(self.hwnd)
+                        && displayed_blank(&rect) == Some(true)
+                    {
+                        crate::storage::log("taskbar_blank_recovered");
+                    }
+                }
                 if signature == self.signature && self.visible && !stale {
                     return;
                 }
@@ -1471,5 +1586,42 @@ mod tests {
         let overflow = placement(&geometry((1000, 1705)), 800, 22, &settings, &mut locked).unwrap();
         // 宽度超过空白带时先被夹取到可用宽度，左边缘仍保持 1000。
         assert_eq!(overflow.left, 1000);
+    }
+
+    /// `invalidate` 必须把上一帧时间清空，下一次 `sync` 才会无条件重绘。
+    #[test]
+    fn invalidate_forces_next_repaint() {
+        let mut taskbar = Taskbar {
+            hwnd: std::ptr::null_mut(),
+            tip: std::ptr::null_mut(),
+            signature: 0,
+            visible: true,
+            hidden_streak: 0,
+            geometry_streak: 0,
+            painted_at: Some(Instant::now()),
+            measured: None,
+        };
+        taskbar.invalidate();
+        assert!(taskbar.painted_at.is_none());
+    }
+
+    /// z 序变化通知只在"帧已经画了一会儿"时才补帧，避免自己置顶触发的通知形成重绘循环。
+    #[test]
+    fn repaint_request_is_throttled_after_paint() {
+        let mut taskbar = Taskbar {
+            hwnd: std::ptr::null_mut(),
+            tip: std::ptr::null_mut(),
+            signature: 0,
+            visible: true,
+            hidden_streak: 0,
+            geometry_streak: 0,
+            painted_at: Some(Instant::now()),
+            measured: None,
+        };
+        assert!(!taskbar.needs_repaint());
+        taskbar.painted_at = Some(Instant::now() - Duration::from_millis(500));
+        assert!(taskbar.needs_repaint());
+        taskbar.visible = false;
+        assert!(!taskbar.needs_repaint());
     }
 }

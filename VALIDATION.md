@@ -1,5 +1,51 @@
 # V1 验证记录
 
+## 2026-11-29 ~ 12-01 修复：点击任务栏/开面板后额度浮层整块消失数秒
+
+环境：Windows 11 家庭版 26200，1920×1080，96 DPI，单显示器；`taskbar.mode=taskbar`、`font_size=12`、`background_alpha=0`、`compact=true`、`colors=true`；`dist\codex-taskbar.exe` 未替换（只在 `target\release` 验证）。
+
+### 现象与根因（两轮实测取证）
+
+- 现象：点击任务栏空白处、打开「隐藏的图标」面板、点开始按钮或启动普通软件后，任务栏中间的额度浮层整块不见，几秒后自行恢复；`log.txt` 期间没有任何 `taskbar_hidden` 记录，说明窗口既没隐藏也没销毁。
+- 取证手段：`GetWindowRect` + 屏幕像素颜色计数（BitBlt + GetDIBits，80~300 ms 采样）+ 顶层窗口 z 序 dump + `SendMessageTimeout(WM_NULL)` 响应性探测。
+- 第一轮：消失时浮层 `IsWindowVisible=1`、尺寸不变，窗口矩形内只剩 1 种颜色，z 序 dump 为 `above: Shell_TrayWnd/explorer`，浮层自身仍 `WS_EX_TOPMOST` —— Shell 把任务栏提到 topmost 组顶，把 owner 为任务栏的浮层盖住。
+- 第二轮（只置顶、不重绘的中间版本）：消失时 `above=[]`（没有窗口压在上面），`GW_HWNDPREV` 链只有隐藏的 ForegroundStaging/IME 辅助窗口，宿主 `hostPing` 全程 0 ms（UI 线程没卡）。即点击引起 z 序变化后 DWM 丢弃了分层窗口表面，**只有重新 `UpdateLayeredWindow` 才恢复，单靠改 z 序不行**。
+- 恢复来源：`REPAINT_AFTER`（5 秒）心跳里的重绘，所以表现为「几秒后恢复」。实测空白 4.1 / 4.2 / 3.7 / 3.3 / 3.3 秒；另一次因 CLI 查询超时叠加达 26 秒。
+
+### 修复
+
+- `tray`：`SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)` 回调只 `PostMessage` 给宿主窗口；宿主收到后先 `Taskbar::invalidate()`（清 `painted_at`）再走一次 `taskbar_sync()`，即"重新置顶 + 立刻补一帧"，不再等 5 秒心跳。退出时 `UnhookWinEvent`。事件驱动，不新增轮询定时器。
+- `taskbar`：新增 `Taskbar::invalidate()`。中间版本尝试过的 `lift_if_covered()`（只 `SetWindowPos` 不重绘）已删除——它修不掉表面丢失，只会让空白持续到下一次心跳。
+- `Cargo.toml`：windows-sys 增加 `Win32_UI_Accessibility` feature（同一 crate，无新增依赖，`Cargo.lock` 未变）。
+
+### 已验证
+
+| 项 | 方式 | 结果 |
+|---|---|---|
+| 修复前基线 | 合成点击任务栏空白处 (1400,1064) | 点击后首次采样即 `colors=1`、`above=[Shell_TrayWnd/explorer]`；约 1 秒后回到 57 色 |
+| 中间版本（只置顶） | 点击后 200~250 ms 采样 | 仍 `colors=1` 持续 3.3 秒，`hostPing=0 ms`、`above=[]`，证明是表面丢失而非遮挡或被卡 |
+| 最终版本点击 | 连点空白带 (1200/1250/1300/1350/1450/1500, y=1064) 各 5 次 | 全程无 `colors<=2` 采样，内容保持展示 |
+| 隐藏图标面板 | 合成点击溢出箭头 (1655,1064) | 无空白帧 |
+| 开始菜单 | 合成 Win 键打开与关闭 | 无空白帧 |
+| 启动软件 | `Start-Process notepad` 后 14 秒采样 | 无空白帧 |
+| 标准验证 | 见下 | 通过 |
+
+标准验证（最终版 606,208 字节）：`cargo test` 76 项通过（新增 `invalidate_forces_next_repaint`）、`cargo clippy --all-targets -- -D warnings` 通过、`cargo build --release` 通过；`tools\test-interaction.ps1` 三项全 Pass（`PendingRpcShutdownMs` 7 ms）、`tools\test-recovery.ps1` 两项 Pass。
+
+### 未验证 / 已知问题
+
+- 未做真实鼠标复验：本轮用合成点击 + 像素/z 序采样，需用户按平时习惯点几次目视确认。
+- 未验证 Explorer 重启（任务栏重建）、多显示器、五档 DPI。
+- `tools\test-tray.ps1` 仍按「托盘图标常驻」断言，与 2026-11-27「浮层正常时不注册托盘图标」的设计冲突，运行时报 `Tray registration failed`；与本次改动无关，本轮未改脚本。
+
+### 追加：自检自愈 + 可见性回归（2026-12-01）
+
+- 自检：`taskbar::displayed_blank()` 在本轮重绘前读回浮层矩形像素，`covered_above()` 先排除任务栏弹出层等合法遮挡；命中"只剩一种颜色且上方无窗口"则记 `taskbar_blank_recovered`（每轮最多一次）。
+- 覆盖"前台不变"的 z 序变化：浮层窗口过程新增 `WM_WINDOWPOSCHANGED` → 投递 `taskbar::RELIFT`，宿主用 `Taskbar::needs_repaint()`（200 ms 节流）判断后补帧；该路径原先只能等 5 秒心跳。
+- 新增回归脚本 `tools\test-overlay-visibility.ps1`：点任务栏空白处、开关开始菜单、点任务栏时钟，各采样 3 秒（100 ms 间隔），最长连续空白 > 500 ms 判 Fail；只做界面操作，不改设置、不联网、不重启 Explorer、不结束运行中的程序。已写入 `AGENTS.md` 标准验证流程。
+- 实测（2026-12-01，Release 607,232 字节）：三例均 `LongestBlankMs=0`、`MinColors=43~44`、`RESULT: Pass`；`cargo test` 77 项（新增 `repaint_request_is_throttled_after_paint`）、Clippy 通过；`test-interaction`（三项 Pass、退出 10 ms）、`test-recovery`（两项 Pass）通过；运行 6 分钟日志中 `taskbar_blank_recovered` 计数为 0，未出现遮挡误报。
+- 判定阈值 500 ms 依据既有实测校准（修复前空白采样 `colors=1` 持续 3.3~4.2 秒），未在旧版本上复跑该脚本验证其会 Fail。
+
 ## 2026-11-27 P5-V：任务栏浮层实机验收
 
 环境：Windows 11 家庭版 26200.9550，1920×1080，96 DPI，单显示器；Git 基线 `a898388`；EXE 603,136 字节（自绘提示最终构建 606,208）；`taskbar.mode=both`（除模式用例）。

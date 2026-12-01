@@ -36,6 +36,7 @@ cargo build --release
 .\tools\test-interaction.ps1  # 菜单、手动刷新、60 秒调度、查询中退出
 .\tools\test-tray.ps1         # 原生托盘与单实例
 .\tools\test-opencode.ps1     # OpenCode 阻塞、独立退避、阻塞中退出（本地黑洞代理，不联网）
+.\tools\test-overlay-visibility.ps1   # 浮层可见性：点任务栏/开面板后不得出现空白帧
 .\tools\measure.ps1 -Seconds 600   # 资源采样
 ```
 

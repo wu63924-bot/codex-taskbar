@@ -1,6 +1,6 @@
 # 进度：Codex Taskbar
 
-更新日期：2026-11-27
+更新日期：2026-11-29
 
 ## 阶段划分
 
@@ -105,6 +105,7 @@ P3 代码与离线验证已完成；本机 `OPENCODE_API_KEY` 请求返回 401�
 - P2 reviewer 核对结论：403 退避 300 秒与基线 `error.contains("HTTP 403")` 一致；401 只清内存、不删磁盘缓存，与基线一致；退出日志行集与基线一致
 - `test-interaction.ps1` 的 `PendingRpcShutdownMs` 单次出现 118 ms，随后复跑为 7 ms，判定为测量噪声；若再次复现需单独排查
 - `codex::now()` 仍被 `worker`/`tray` 复用，属模块位置耦合（无行为影响），可在 P4 移至公共模块
+- `tools\test-tray.ps1` 仍断言托盘图标常驻，与 2026-11-27「浮层正常时不注册托盘图标、仅创建失败时兜底」的设计冲突，运行时报 `Tray registration failed`；脚本需与设计对齐，本轮未改
 
 ## 最近一次验证命令
 
@@ -136,3 +137,7 @@ cargo clippy --all-targets -- -D warnings
 
 结果（修复浮层文字被裁切，2026-11-28）：现象是左右两端文字被切（`Go`→`io`、末尾 `%` 缺失）。三处根因：① `placement()` 锁定基准 x 后只改 `left` 仍沿用旧 `right`，窗口被压窄（日志 `taskbar_set want=266 now=256`），改为 `right = x + width`；② `DrawTextW(DT_CALCRECT)` 测宽比 `TextOutW` 的 advance 偏小，改用 `GetTextExtentPoint32W` 并取其 `cy` 作行高；③ 每轮 sync 都从字符估算起步，先缩后扩会闪一帧裁切，新增 `Taskbar.measured` 记住实测宽度并把估算系数从 0.6 调到 0.7。`cargo test` 75 项（新增宽度断言）、Clippy、Release 606,208 字节通过。实测：冷启动与 12 秒稳态无 `paint_overflow`；浮层 266×22、57 色（修复前 256 宽、42 色）；打开计算器后左边缘 893 与宽度 266 不变。保留 `paint_overflow` 日志作为异常诊断。
 结果（显示位置稳定，2026-11-28）：原实现每轮按空白带中心重新居中，空白带左界是 `ReBarWindow32` 右缘，打开未固定程序会加按钮使其变宽，中心随之漂移。改为基准锁定：`placement()` 首次按锚点算出基准 `x` 存入 `State.taskbar_x`（内存保留，跨窗口重建不丢），之后仅 `clamp` 到当前空白带；被挤压时临时让位，恢复后回到基准；用户改「显示位置」清空基准。`cargo test` 75 项（新增 `placement_keeps_position_until_it_would_overflow`）、Clippy、Release 606,208 字节全部通过。实测打开计算器：空白带 348→378，浮层左边缘保持 903 不变；关闭后仍 903。未验证：分辨率/显示器切换后基准越界只夹取不回居中。
+
+结果（修复点击任务栏后浮层整块消失数秒，2026-11-29 ~ 12-01）：现象是点击任务栏空白处、打开「隐藏的图标」面板、点开始按钮或启动普通软件后，任务栏中间的额度浮层整块不见，几秒后自行恢复，日志无任何 `taskbar_hidden`。两轮取证（屏幕像素颜色计数 80~300 ms 采样 + 顶层 z 序 dump + `SendMessageTimeout(WM_NULL)` 响应性探测）：消失时浮层 `IsWindowVisible=1`、尺寸不变，窗口矩形内只剩 1 种颜色；第一轮 z 序为 `above: Shell_TrayWnd/explorer`（任务栏被提到 topmost 组顶盖住浮层），第二轮 `above=[]` 且 `hostPing=0 ms`（UI 线程没卡，`GW_HWNDPREV` 只有隐藏辅助窗口）——即点击引起的 z 序变化让 DWM 丢弃了分层窗口表面，**只有重新 `UpdateLayeredWindow` 才能恢复，仅改 z 序不行**；恢复之所以要几秒，是因为重绘只发生在 5 秒心跳里（实测空白 3.3~4.2 秒，另一次叠加 CLI 查询超时达 26 秒）。修复：`tray` 用 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)` 事件驱动，宿主收到后 `Taskbar::invalidate()` + `taskbar_sync()`，等于「重新置顶 + 立刻补一帧」，不再等心跳；中间版本试过的 `lift_if_covered()`（只置顶不重绘）已删除；`Cargo.toml` 增 `Win32_UI_Accessibility` feature（同一 crate，无新依赖，`Cargo.lock` 未变）。`cargo test` 76 项（新增 `invalidate_forces_next_repaint`）、Clippy、Release 606,208 字节通过；`test-interaction`（三项 Pass、退出 7 ms）、`test-recovery`（两项 Pass）通过。实测：修复前点击后首次采样即 `colors=1`；最终版连点空白带各 5 次、点隐藏图标面板、开关开始菜单、启动 notepad，全程无 `colors<=2` 采样。`tools\test-tray.ps1` 因仍断言托盘图标常驻而失败（与 11-27 设计冲突，非本次回归）。未验证：真实鼠标目视、Explorer 重启后重建、多显示器与五档 DPI、「前台不变但 z 序改变」的其它触发源（仍靠心跳兜底）；`dist\codex-taskbar.exe` 未替换。
+
+结果（浮层自检自愈 + 可见性回归，2026-12-01）：接上一轮，补两处根因收尾。① **自检自愈**：`taskbar::displayed_blank()` 在本轮重绘前读回屏幕像素，若"浮层矩形内只剩一种颜色且上方没有可见窗口"就记固定分类 `taskbar_blank_recovered`（每轮最多一次，`covered_above()` 排除任务栏弹出层等合法遮挡，避免误报）；`Taskbar::needs_repaint()` 给补帧加 200 ms 节流。② **覆盖"前台不变"的触发**：浮层窗口过程新增 `WM_WINDOWPOSCHANGED` → 投递 `taskbar::RELIFT`，宿主收到后按 `needs_repaint()` 判断并补帧，堵住"z 序变了但前台没变"这条原先只能等 5 秒心跳的路径。③ **回归脚本** `tools\test-overlay-visibility.ps1`：真实点任务栏空白处、开关开始菜单、点任务栏时钟，各采样 3 秒（100 ms 间隔），空白超过 500 ms 即 Fail；已写入 `AGENTS.md` 标准验证流程。`cargo test` 77 项（新增 `repaint_request_is_throttled_after_paint`）、Clippy、Release 607,232 字节通过；`test-overlay-visibility`（三例 `LongestBlankMs=0`、`MinColors=44`、RESULT: Pass）、`test-interaction`（三项 Pass、退出 10 ms）、`test-recovery`（两项 Pass）通过；运行 6 分钟日志中 `taskbar_blank_recovered` 计数为 0（无遮挡误报）。未验证：真实鼠标目视、Explorer 重启、多显示器与五档 DPI；`dist\codex-taskbar.exe` 未替换。

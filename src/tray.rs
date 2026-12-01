@@ -10,6 +10,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{Arc, Mutex},
 };
+use std::sync::atomic::{AtomicIsize, Ordering};
 use windows_sys::Win32::{
     Foundation::*,
     Storage::FileSystem::FileTimeToLocalFileTime,
@@ -20,6 +21,14 @@ use windows_sys::Win32::{
     Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromRect},
     UI::HiDpi::*,
 };
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+
+/// 浮层可能被提到 topmost 组顶的任务栏盖住；前台窗口变化时向宿主投递该消息做补偿。
+///
+/// 用事件而不是定时轮询：点击任务栏、打开任务栏弹出层都会更换前台窗口，正好覆盖全部触发场景。
+const LIFT: u32 = WM_APP + 5;
+/// 宿主窗口句柄：事件回调运行在本进程消息泵所在线程，用它把补偿请求投回消息队列。
+static HOST: AtomicIsize = AtomicIsize::new(0);
 
 const CALLBACK: u32 = WM_APP + 1;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
@@ -1094,6 +1103,26 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
         }
     }
 }
+/// 前台窗口变化：请求宿主把被任务栏盖住的浮层重新置顶。
+///
+/// 回调在本进程消息泵所在线程执行（`WINEVENT_OUTOFCONTEXT`），这里只投递消息，不做任何窗口操作。
+unsafe extern "system" fn foreground_changed(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _window: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    unsafe {
+        let host = HOST.load(Ordering::Relaxed) as HWND;
+        if !host.is_null() {
+            PostMessageW(host, LIFT, 0, 0);
+        }
+    }
+}
+
 unsafe extern "system" fn procedure(
     hwnd: HWND,
     message: u32,
@@ -1129,6 +1158,27 @@ unsafe extern "system" fn procedure(
                 state.icon = None;
                 taskbar_sync(hwnd, state);
                 let _ = update(hwnd, state);
+                0
+            }
+            LIFT => {
+                // 前台变化（点任务栏、开任务栏弹出层、切换软件）会让 Shell 把任务栏提到 topmost
+                // 组顶盖住浮层，同时 DWM 可能丢掉分层表面；这里立刻补一帧：既重新置顶又恢复画面，
+                // 不必等 5 秒心跳（实测空白 1~4 秒）。
+                if let Some(taskbar) = &mut state.taskbar {
+                    taskbar.invalidate();
+                }
+                taskbar_sync(hwnd, state);
+                0
+            }
+            crate::taskbar::RELIFT => {
+                // 浮层自身 z 序被系统改动（前台没变的任务栏重排等）：DWM 可能已丢掉表面，
+                // 这里立刻补一帧。`needs_repaint` 自带节流，避免自己置顶触发的通知反复重绘。
+                if state.taskbar.as_ref().is_some_and(|t| t.needs_repaint()) {
+                    if let Some(taskbar) = &mut state.taskbar {
+                        taskbar.invalidate();
+                    }
+                    taskbar_sync(hwnd, state);
+                }
                 0
             }
             crate::taskbar::HOVER => {
@@ -1252,6 +1302,18 @@ pub fn run(smoke: bool) -> Result<(), String> {
             tray_fallback: false,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state) as *mut State as isize);
+        // 点击任务栏、打开任务栏弹出层或切换前台窗口时，Shell 会把任务栏提到 topmost 组顶，
+        // 把浮层整块盖住；这里用前台窗口变化事件立即补偿，不再等 5 秒心跳重绘。
+        HOST.store(hwnd as isize, Ordering::Relaxed);
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(foreground_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
         if let Err(e) = update(hwnd, &mut state) {
             DestroyWindow(hwnd);
             return Err(e);
@@ -1279,6 +1341,10 @@ pub fn run(smoke: bool) -> Result<(), String> {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        if !hook.is_null() {
+            UnhookWinEvent(hook);
+        }
+        HOST.store(0, Ordering::Relaxed);
         UnregisterClassW(class.as_ptr(), instance);
         Ok(())
     }
