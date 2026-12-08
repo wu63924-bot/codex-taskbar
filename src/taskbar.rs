@@ -311,10 +311,15 @@ pub fn suppressed() -> bool {
         }
         // 只认真全屏/演示态。`QUNS_BUSY` 覆盖面过宽（开始菜单、任务视图、任务栏弹出层等
         // 普通交互都可能命中），会让浮层误判为应隐藏，因此不参与判断。
+        //
+        // `QUNS_RUNNING_D3D_FULL_SCREEN` 单独也不可信：任务栏缩略图预览与窗口切换动画同样走
+        // D3D 合成，点击任务栏应用图标时系统会在该状态与 `QUNS_ACCEPTS_NOTIFICATIONS` 之间
+        // 反复闪现（实测 0.3~1.4 秒一段、fg 为 `Shell_TrayWnd`）。只按它判断会销毁浮层，
+        // 表现为"跟着任务栏图标一起显示和消失"。因此该状态必须再用前台窗口铺满显示器确认。
         let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
-        if SHQueryUserNotificationState(&mut state) >= 0
-            && matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
-        {
+        let notified = SHQueryUserNotificationState(&mut state) >= 0;
+        if notified && state == QUNS_PRESENTATION_MODE {
+            // 演示模式是用户显式设置的持续状态，不需要几何佐证。
             return true;
         }
         fullscreen_foreground()

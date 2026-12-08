@@ -19,6 +19,7 @@ public static class OverlayCheck {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr p);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr p);
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
@@ -80,6 +81,16 @@ public static class OverlayCheck {
         return seen.Count;
     }
 
+    /// 任务栏全部后代窗口。Win11 的任务栏是分层嵌套的 XAML 结构，`GetWindow` 逐层遍历在不同
+    /// 版本上会落空，`EnumChildWindows` 直接给出整棵子树，更稳。
+    public static List<IntPtr> Descendants() {
+        var found = new List<IntPtr>();
+        IntPtr tray = FindWindowW("Shell_TrayWnd", null);
+        if (tray == IntPtr.Zero) return found;
+        EnumChildWindows(tray, (h, p) => { found.Add(h); return true; }, IntPtr.Zero);
+        return found;
+    }
+
     /// 任务栏空白带：按钮区右缘到托盘左缘之间。
     public static bool Band(out int left, out int right, out int y) {
         left = 0; right = 0; y = 0;
@@ -90,27 +101,29 @@ public static class OverlayCheck {
         y = (bar.top + bar.bottom) / 2;
         left = bar.left;
         right = bar.right;
-        IntPtr child = GetWindow(tray, 5); // GW_CHILD
-        while (child != IntPtr.Zero) {
+        foreach (var h in Descendants()) {
             RECT r;
-            if (IsWindowVisible(child) && GetWindowRect(child, out r) && r.right > r.left) {
-                string cls = Cls(child);
-                if (cls == "ReBarWindow32" || cls == "Start" || cls == "TrayDummySearchControl") left = Math.Max(left, r.right);
-                if (cls == "TrayNotifyWnd") right = Math.Min(right, r.left);
-                IntPtr inner = GetWindow(child, 5);
-                while (inner != IntPtr.Zero) {
-                    RECT ir;
-                    if (IsWindowVisible(inner) && GetWindowRect(inner, out ir) && ir.right > ir.left) {
-                        string icls = Cls(inner);
-                        if (icls == "ReBarWindow32" || icls == "MSTaskSwWClass") left = Math.Max(left, ir.right);
-                        if (icls == "TrayNotifyWnd") right = Math.Min(right, ir.left);
-                    }
-                    inner = GetWindow(inner, 2); // GW_HWNDNEXT
-                }
+            if (!IsWindowVisible(h) || !GetWindowRect(h, out r) || r.right <= r.left) continue;
+            string cls = Cls(h);
+            if (cls == "ReBarWindow32" || cls == "Start" || cls == "TrayDummySearchControl" || cls == "MSTaskSwWClass") {
+                left = Math.Max(left, r.right);
             }
-            child = GetWindow(child, 2);
+            if (cls == "TrayNotifyWnd") right = Math.Min(right, r.left);
         }
         return right - left > 120;
+    }
+
+    /// 任务按钮区（`MSTaskSwWClass`）：Win11 的任务按钮由它承载，点到它才等于点应用图标。
+    public static bool Buttons(out int left, out int right, out int y) {
+        left = 0; right = 0; y = 0;
+        foreach (var h in Descendants()) {
+            if (Cls(h) != "MSTaskSwWClass") continue;
+            RECT r;
+            if (!GetWindowRect(h, out r)) continue;
+            left = r.left; right = r.right; y = (r.top + r.bottom) / 2;
+            return right - left > 60;
+        }
+        return false;
     }
 
     public static void Click(int x, int y) {
@@ -125,6 +138,8 @@ public static class OverlayCheck {
         keybd_event(vk, 0, 0, UIntPtr.Zero);
         keybd_event(vk, 0, 2, UIntPtr.Zero);
     }
+
+
 }
 '@
 
@@ -166,6 +181,9 @@ $results = New-Object System.Collections.Generic.List[object]
 $bandLeft = 0; $bandRight = 0; $bandY = 0
 $hasBand = [OverlayCheck]::Band([ref]$bandLeft, [ref]$bandRight, [ref]$bandY)
 
+$buttonLeft = 0; $buttonRight = 0; $buttonY = 0
+$hasButtons = [OverlayCheck]::Buttons([ref]$buttonLeft, [ref]$buttonRight, [ref]$buttonY)
+
 $cases = @(
     @{
         Name = '开始菜单开合'
@@ -179,6 +197,17 @@ $cases = @(
         Name = '任务栏空白处点击'
         Act  = {
             if ($hasBand) { [OverlayCheck]::Click($bandLeft + 8, $bandY) } else { throw '任务栏空白带识别失败' }
+        }
+    },
+    @{
+        Name = '任务栏应用图标点击'
+        Act  = {
+            if (-not $hasButtons) { throw '任务栏按钮区识别失败' }
+            $span = $buttonRight - $buttonLeft
+            foreach ($step in @(0.2, 0.4, 0.6, 0.8)) {
+                [OverlayCheck]::Click([int]($buttonLeft + $span * $step), $buttonY)
+                Start-Sleep -Milliseconds 350
+            }
         }
     },
     @{

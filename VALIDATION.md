@@ -46,6 +46,16 @@
 - 实测（2026-12-01，Release 607,232 字节）：三例均 `LongestBlankMs=0`、`MinColors=43~44`、`RESULT: Pass`；`cargo test` 77 项（新增 `repaint_request_is_throttled_after_paint`）、Clippy 通过；`test-interaction`（三项 Pass、退出 10 ms）、`test-recovery`（两项 Pass）通过；运行 6 分钟日志中 `taskbar_blank_recovered` 计数为 0，未出现遮挡误报。
 - 判定阈值 500 ms 依据既有实测校准（修复前空白采样 `colors=1` 持续 3.3~4.2 秒），未在旧版本上复跑该脚本验证其会 Fail。
 
+### 追加：点击任务栏应用图标时浮层闪没（2026-12-08）
+
+- 现象：点任务栏上的应用图标，浮层跟着一起消失又出现。
+- 取证（100 ms 采样，只读）：点击任务栏按钮时 `SHQueryUserNotificationState` 在 `QUNS_RUNNING_D3D_FULL_SCREEN`(2) 与 `QUNS_ACCEPTS_NOTIFICATIONS`(5) 之间反复闪现，每段 0.3~1.4 秒，期间前台窗口为 `Shell_TrayWnd`、`autohide=False`、`tbVis=True`；`suppressed()` 单独采信 quns=2，于是每段闪现都销毁再重建浮层。日志侧 `taskbar_hidden reason=suppressed` 累计 516 条，远超真实全屏使用次数。
+- 修复：`suppressed()` 中 `QUNS_RUNNING_D3D_FULL_SCREEN` 必须再用 `fullscreen_foreground()`（前台窗口铺满显示器）佐证——任务栏缩略图与切换动画同样走 D3D 合成；`QUNS_PRESENTATION_MODE` 保留直接采信。抑制另加 `SUPPRESS_DWELL = 1500 ms` 连续成立门槛（`dwell_elapsed()`），自动隐藏滑出等抖动不再触发销毁。
+- 回归脚本：新增"任务栏应用图标点击"用例（点 `MSTaskSwWClass` 区域 4 个位置）；同时把任务栏窗口识别从 `GetWindow` 逐层遍历改为 `EnumChildWindows` 平铺枚举（Win11 任务栏是嵌套 XAML，原写法会落空，导致空白带退化成 0-1920、点到按钮区外）。
+- 实测（2026-12-08，Release 607,744 字节）：连点 6 个按钮位置 `taskbar_hidden` 增量 0、浮层 hwnd 不变；8 次点击 + 3 轮 × 8 次点击逐样本采样（60 ms）无 `ABSENT`；`test-overlay-visibility` 连续 5 轮 × 4 用例全部 `LongestBlankMs=0`、`RESULT: Pass`（空白带 318-1705）；`cargo test` 78 项、Clippy、Release 通过；`test-interaction` 三项 Pass（退出 10 ms）；`test-recovery` 两项 Pass。
+- `test-recovery` 的注意点：若鼠标停在浮层上再启动测试，浮层左键会被当作"立即刷新"多测一次查询，脚本报 `Unexpected early retry` / `Unexpected retry count`；把鼠标移离任务栏后稳定通过，非代码回归。
+- 未验证：Windows 10、真实全屏游戏/网页全屏视频下抑制是否仍及时（quns 判定收紧后改由前台窗口几何决定）、多显示器与五档 DPI。
+
 ## 2026-11-27 P5-V：任务栏浮层实机验收
 
 环境：Windows 11 家庭版 26200.9550，1920×1080，96 DPI，单显示器；Git 基线 `a898388`；EXE 603,136 字节（自绘提示最终构建 606,208）；`taskbar.mode=both`（除模式用例）。

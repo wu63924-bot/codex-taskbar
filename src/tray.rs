@@ -9,6 +9,7 @@ use std::{
     mem::zeroed,
     ptr::{null, null_mut},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows_sys::Win32::{
@@ -67,6 +68,8 @@ const TASKBAR_PLATFORM_BASE: usize = 170;
 const TASKBAR_ORDER_BASE: usize = 180;
 const TASKBAR_PLATFORM_END: usize = TASKBAR_PLATFORM_BASE + 3;
 const TASKBAR_ORDER_END: usize = TASKBAR_ORDER_BASE + 3;
+/// 抑制条件必须连续成立这么久才真正销毁浮层，用来吸收全屏判定与自动隐藏的瞬时抖动。
+const SUPPRESS_DWELL: Duration = Duration::from_millis(1500);
 /// 任务栏浮层的兜底校验周期（毫秒）：几何、自动隐藏与全屏状态。
 const TASKBAR_CHECK_MS: u32 = 5000;
 pub fn wide(text: &str) -> Vec<u16> {
@@ -426,16 +429,29 @@ fn taskbar_data(views: &Views, settings: &crate::storage::Settings, now: u64) ->
     }
     data
 }
+/// 抑制是否已持续足够久：首次命中记录起点，条件失效时调用方负责清空。
+fn dwell_elapsed(since: &mut Option<Instant>, now: Instant) -> bool {
+    let start = *since.get_or_insert(now);
+    now.duration_since(start) >= SUPPRESS_DWELL
+}
+
 /// 创建（必要时）并刷新任务栏浮层；创建失败时用托盘图标兜底，避免没有任何入口。
 fn taskbar_sync(hwnd: HWND, state: &mut State) {
         // 全屏应用、全屏视频、演示模式或任务栏自动隐藏滑出时不保留浮层：直接销毁窗口，
         // 可同时释放分层窗口位图、字体与显存占用，恢复后按需重建。
+        //
+        // 抑制条件必须持续一段时间才生效：自动隐藏滑出、窗口切换动画等会让状态瞬时抖动，
+        // 一抖就销毁再重建，肉眼看到的就是浮层无故消失又出现。
         if crate::taskbar::suppressed() {
-            if state.taskbar.is_some() {
-                crate::storage::log("taskbar_hidden reason=suppressed");
-                state.taskbar = None;
+            if dwell_elapsed(&mut state.suppressed_since, Instant::now()) {
+                if state.taskbar.is_some() {
+                    crate::storage::log("taskbar_hidden reason=suppressed");
+                    state.taskbar = None;
+                }
+                return;
             }
-            return;
+        } else {
+            state.suppressed_since = None;
         }
         // 浮层始终启用：托盘图标只在浮层创建失败时作为兜底入口出现。
         // owner 是任务栏，Explorer 重启会连带销毁 owned window，这里检测并重建。
@@ -516,6 +532,8 @@ struct State {
     taskbar_x: Option<i32>,
     /// 浮层创建失败时是否已降级为托盘图标（仅作为兜底入口，不作为常规模式）。
     tray_fallback: bool,
+    /// 抑制条件开始成立的时刻：连续成立 `SUPPRESS_DWELL` 后才真正销毁浮层。
+    suppressed_since: Option<Instant>,
 }
 fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut d: NOTIFYICONDATAW = unsafe { zeroed() };
@@ -1300,6 +1318,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
             // 浮层横向位置在内存里跨重建保留：退出全屏或 Explorer 重启后不跳回居中。
             taskbar_x: None,
             tray_fallback: false,
+            suppressed_since: None,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state) as *mut State as isize);
         // 点击任务栏、打开任务栏弹出层或切换前台窗口时，Shell 会把任务栏提到 topmost 组顶，
@@ -1687,5 +1706,20 @@ mod tests {
         assert_eq!(empty[0].short, "GPT");
         assert!(empty[0].stale);
         assert!(empty[0].windows.iter().all(|window| window.remaining.is_none()));
+    }
+
+    /// 抑制要连续成立满 `SUPPRESS_DWELL` 才生效，中途失效即重新计时。
+    #[test]
+    fn dwell_needs_continuous_suppression() {
+        let start = Instant::now();
+        let mut since = None;
+        // 第一次命中：只记录起点，不立即销毁。
+        assert!(!dwell_elapsed(&mut since, start));
+        // 抖动消失后调用方清空，计时重来。
+        since = None;
+        let later = start + Duration::from_millis(1000);
+        assert!(!dwell_elapsed(&mut since, later));
+        // 同一段持续状态下满 `SUPPRESS_DWELL` 才返回 true。
+        assert!(dwell_elapsed(&mut since, later + SUPPRESS_DWELL));
     }
 }
