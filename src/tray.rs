@@ -70,6 +70,8 @@ const TASKBAR_PLATFORM_END: usize = TASKBAR_PLATFORM_BASE + 3;
 const TASKBAR_ORDER_END: usize = TASKBAR_ORDER_BASE + 3;
 /// 抑制条件必须连续成立这么久才真正销毁浮层，用来吸收全屏判定与自动隐藏的瞬时抖动。
 const SUPPRESS_DWELL: Duration = Duration::from_millis(1500);
+/// 空白自愈看门狗的检查周期（毫秒）：DWM 丢弃分层表面后只要几百毫秒就能被发现并补帧。
+const OVERLAY_WATCH_MS: u32 = 100;
 /// 任务栏浮层的兜底校验周期（毫秒）：几何、自动隐藏与全屏状态。
 const TASKBAR_CHECK_MS: u32 = 5000;
 pub fn wide(text: &str) -> Vec<u16> {
@@ -1245,6 +1247,22 @@ unsafe extern "system" fn procedure(
                 } else if wparam == 5 {
                     taskbar_sync(hwnd, state);
                     let _ = update(hwnd, state);
+                } else if wparam == 6 {
+                    // 看门狗：两种失效在这里都看不出来——被任务栏压到下层（画面被任务栏盖住）
+                    // 与分层表面被 DWM 丢弃（窗口正常但整块透明），且都不一定伴随可订阅事件。
+                    let reason = match state.taskbar.as_mut() {
+                        Some(taskbar) if taskbar.covered_by_taskbar() => Some("taskbar_relifted"),
+                        Some(taskbar) if taskbar.is_blank() => Some("taskbar_blank_recovered"),
+                        _ => None,
+                    };
+                    if let Some(reason) = reason {
+                        if let Some(taskbar) = &mut state.taskbar {
+                            taskbar.raise();
+                            taskbar.invalidate();
+                        }
+                        crate::storage::log(reason);
+                        taskbar_sync(hwnd, state);
+                    }
                 } else {
                     let _ = update(hwnd, state);
                 }
@@ -1343,6 +1361,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
             state.worker = Some(Worker::start(hwnd as usize, shared)?);
             SetTimer(hwnd, 2, 60000, None);
             SetTimer(hwnd, 5, TASKBAR_CHECK_MS, None);
+            SetTimer(hwnd, 6, OVERLAY_WATCH_MS, None);
         }
         if std::env::args().any(|a| a == "--monitor-smoke") {
             SetTimer(hwnd, 3, 130000, None);

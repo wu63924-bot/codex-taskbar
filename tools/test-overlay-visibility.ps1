@@ -184,6 +184,25 @@ $hasBand = [OverlayCheck]::Band([ref]$bandLeft, [ref]$bandRight, [ref]$bandY)
 $buttonLeft = 0; $buttonRight = 0; $buttonY = 0
 $hasButtons = [OverlayCheck]::Buttons([ref]$buttonLeft, [ref]$buttonRight, [ref]$buttonY)
 
+# 任务栏应用按钮：坐标法只能点到按钮区，UIA 才能定位到"正在运行的应用"图标本身。
+$appButton = $null
+try {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes -ErrorAction Stop
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    $trayCondition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, 'Shell_TrayWnd')
+    $trayElement = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $trayCondition)
+    if ($trayElement) {
+        $descendants = $trayElement.FindAll(
+            [System.Windows.Automation.TreeScope]::Descendants,
+            [System.Windows.Automation.Condition]::TrueCondition)
+        foreach ($element in $descendants) {
+            if ($element.Current.Name -match '运行窗口') { $appButton = $element; break }
+        }
+    }
+} catch {
+    $appButton = $null
+}
+
 $cases = @(
     @{
         Name = '开始菜单开合'
@@ -194,13 +213,20 @@ $cases = @(
         }
     },
     @{
-        Name = '任务栏空白处点击'
+        Name = '任务栏应用图标点击（UIA）'
         Act  = {
-            if ($hasBand) { [OverlayCheck]::Click($bandLeft + 8, $bandY) } else { throw '任务栏空白带识别失败' }
+            if (-not $appButton) { throw '未找到任务栏上正在运行的应用按钮' }
+            $box = $appButton.Current.BoundingRectangle
+            $cx = [int]($box.X + $box.Width / 2)
+            $cy = [int]($box.Y + $box.Height / 2)
+            foreach ($n in 1..4) {
+                [OverlayCheck]::Click($cx, $cy)
+                Start-Sleep -Milliseconds 300
+            }
         }
     },
     @{
-        Name = '任务栏应用图标点击'
+        Name = '任务栏应用图标点击（坐标）'
         Act  = {
             if (-not $hasButtons) { throw '任务栏按钮区识别失败' }
             $span = $buttonRight - $buttonLeft
@@ -208,6 +234,12 @@ $cases = @(
                 [OverlayCheck]::Click([int]($buttonLeft + $span * $step), $buttonY)
                 Start-Sleep -Milliseconds 350
             }
+        }
+    },
+    @{
+        Name = '任务栏空白处点击'
+        Act  = {
+            if ($hasBand) { [OverlayCheck]::Click($bandLeft + 8, $bandY) } else { throw '任务栏空白带识别失败' }
         }
     },
     @{

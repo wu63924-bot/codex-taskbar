@@ -565,17 +565,17 @@ fn displayed_blank(rect: &RECT) -> Option<bool> {
     }
 }
 
-/// 浮层上方是否有可见窗口与它相交：任务栏弹出层等合法遮挡时不做空白自检，避免误报。
-fn covered_above(hwnd: HWND) -> bool {
+/// 浮层正上方第一个可见且与它相交的窗口。
+fn first_above(hwnd: HWND) -> Option<HWND> {
     unsafe {
         let mut own: RECT = zeroed();
         if GetWindowRect(hwnd, &mut own) == 0 {
-            return true;
+            return None;
         }
         let mut above = GetWindow(hwnd, GW_HWNDPREV);
         for _ in 0..8 {
             if above.is_null() {
-                return false;
+                return None;
             }
             let mut rect: RECT = zeroed();
             if IsWindowVisible(above) != 0
@@ -585,13 +585,19 @@ fn covered_above(hwnd: HWND) -> bool {
                 && rect.top < own.bottom
                 && rect.bottom > own.top
             {
-                return true;
+                return Some(above);
             }
             above = GetWindow(above, GW_HWNDPREV);
         }
-        true
+        None
     }
 }
+
+/// 浮层上方是否有可见窗口与它相交：任务栏弹出层等合法遮挡时不做空白自检，避免误报。
+fn covered_above(hwnd: HWND) -> bool {
+    first_above(hwnd).is_some()
+}
+
 /// 绘制一帧并提交到分层窗口。返回提交是否成功。
 unsafe fn paint(
     hwnd: HWND,
@@ -1094,11 +1100,56 @@ impl Taskbar {
     pub fn alive(&self) -> bool {
         unsafe { IsWindow(self.hwnd) != 0 }
     }
+    /// 是否被任务栏本身压在下面：Shell 在前台切换或任务栏重排后会把任务栏提到 topmost 组顶，
+    /// 浮层虽然仍是 topmost，却排在它下面，看起来就是"整块不见"。
+    pub fn covered_by_taskbar(&self) -> bool {
+        unsafe {
+            if self.hwnd.is_null() || !self.visible {
+                return false;
+            }
+            let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
+            !taskbar.is_null() && first_above(self.hwnd) == Some(taskbar)
+        }
+    }
+
+    /// 重新置顶到 topmost 组顶。
+    pub fn raise(&self) {
+        unsafe {
+            if self.hwnd.is_null() {
+                return;
+            }
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     /// 让下一次 `sync` 必定重绘：分层表面在窗口被遮挡、置顶或任务栏重排后可能被 DWM 丢弃，
     /// 丢弃后只有重新 `UpdateLayeredWindow` 才会恢复，仅改 z 序不会。
     pub fn invalidate(&mut self) {
         self.painted_at = None;
     }
+    /// 屏幕上这一行是否已经空白：分层表面被 DWM 丢弃后窗口整块变透明，但句柄、尺寸、可见性
+    /// 全部正常，只有读回像素才能发现。上方有可见窗口（任务栏弹出层等）时不做判断，避免误报。
+    pub fn is_blank(&self) -> bool {
+        unsafe {
+            if self.hwnd.is_null() || !self.visible || covered_above(self.hwnd) {
+                return false;
+            }
+            let mut rect: RECT = zeroed();
+            if GetWindowRect(self.hwnd, &mut rect) == 0 {
+                return false;
+            }
+            displayed_blank(&rect) == Some(true)
+        }
+    }
+
     /// 是否需要在 z 序变化后立刻补帧：刚提交过的帧不重复补，避免自己 `SetWindowPos`
     /// 触发的 `WM_WINDOWPOSCHANGED` 形成重绘循环。
     pub fn needs_repaint(&self) -> bool {
