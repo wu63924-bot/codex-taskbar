@@ -1,6 +1,6 @@
 # 进度：Codex Taskbar
 
-更新日期：2026-11-29
+更新日期：2026-12-14
 
 ## 阶段划分
 
@@ -12,11 +12,22 @@
 | P3 | OpenCode Go 接入、多平台状态栏改造 | 代码完成；真实账户验收受阻（2026-11-27） |
 | P4 | 综合测试、性能优化、实机验收及打包 | 未开始 |
 | P5 | 任务栏额度浮层 | P5-V 实机验收完成；2 处缺陷已修，悬停提示已改为自绘（2026-11-27） |
+| P6 | 多账户管理与任务栏个性化显示 | A 双账户隔离实测；B 数据层离线验证；C 连接与采集已完成离线验证与正式应用实机验收；D 已完成最终收口并冻结（2026-12-14） |
 
 ## 当前阶段
 P5-V 实机验收（Git 基线 `a898388`）已验证定位、字号四档、简洁模式、彩色开关、模式切换、命中测试、左键详情、右键菜单结构、菜单选择链路、自绘悬停提示与 Explorer 重启恢复；修复 tooltip 命中区仅 1×1 与 `TTM_ADDTOOLW` 失败后崩溃两处缺陷。本机 comctl32 v5.82 下**系统 tooltip 无法注册**，悬停提示已改为自绘分层窗口并实测可用；自动隐藏、全屏、睡眠唤醒、副屏与多档 DPI 仍未验证。
 
 P3 代码与离线验证已完成；本机 `OPENCODE_API_KEY` 请求返回 401（key 不被接受），真实额度数值与控制台比对仍未**验证**，不宣称正式支持 OpenCode Go。P4 未开始。
+
+P6 批次 A（多账户认证隔离可行性验证，2026-12-13）已完成**离线**部分：`src/` 零改动，新增测试工具 `tools\test-multi-account-isolation.ps1`。已验证协议不支持按账户读额度（必须独立 `CODEX_HOME`）、独立 `CODEX_HOME` 隔离有效、并发双实例不串号、按需启停整轮 P50 111 ms。**未验证**：真实双账户登录与额度正确性、凭据存储写入路径（`auto` 实测会回退明文 file）、真实并发额度查询。详细记录见 `VALIDATION.md`。批次 B/C/D 需在真实隔离验证通过后进行。
+
+批次 A 补验已用 `tools/test-account-connect-contract.ps1` 对两套本地 CLI schema 跑通统一连接契约 Mock；真实浏览器、Key 安全输入与持久化、实际额度归属均未验证。
+
+后续实测：用户确认 Codex A/B 双窗口额度及重置时间与官方页面一致。测试绑定切换、双实例只读查询、默认监控续查、App Server 取消和错误回调均有证据；生产绑定／缓存、真实迟到授权竞态及正式应用退出仍有验证缺口。OpenCode Go 实测暂缓。详见 `VALIDATION.md`。
+
+P6 批次 C 已完成离线验证与正式应用实机验收（2026-12-14）：账户 A 完成连接、暂停、恢复、断开、重新连接全流程，账户 B 作为隔离证据；取消与重复连接被阻止；最终退出 77 ms 且无残留进程；重启后两个账户由新进程重新核验，未直接展示磁盘旧值。默认 Codex 单账户功能不变，OpenCode Go 新连接仍灰显。实机读数尚未与官方页面对照确认；异常回调与迟到结果、2 小时以上稳定性、原生菜单目视与 Windows 10 未验证。真实数据目录因临时启动项被自动拉起而新增 `accounts.json` 与一个废弃托管目录（未删除，待用户决定）。未修改生产源码，未打包或替换 `dist/`，未开始 D。
+
+P6 批次 D 已完成最终收口并冻结（2026-12-14）：托盘测试契约已按“浮层正常不注册常驻图标、浮层失败时托盘兜底”修正并通过；隔离实机已验证 12 账户 `+2` 折叠与恢复、简洁模式 6/12 账户布局及往返；Cargo、Clippy、Release、RPC、恢复、交互、浮层可见性、多账户隔离和连接契约均通过。候选与临时产物已删除，正式进程、启动项和浮层已恢复；未替换正式 EXE、未修改 `dist/`、未发布。
 
 ## 已完成并已验证
 
@@ -105,7 +116,7 @@ P3 代码与离线验证已完成；本机 `OPENCODE_API_KEY` 请求返回 401�
 - P2 reviewer 核对结论：403 退避 300 秒与基线 `error.contains("HTTP 403")` 一致；401 只清内存、不删磁盘缓存，与基线一致；退出日志行集与基线一致
 - `test-interaction.ps1` 的 `PendingRpcShutdownMs` 单次出现 118 ms，随后复跑为 7 ms，判定为测量噪声；若再次复现需单独排查
 - `codex::now()` 仍被 `worker`/`tray` 复用，属模块位置耦合（无行为影响），可在 P4 移至公共模块
-- `tools\test-tray.ps1` 仍断言托盘图标常驻，与 2026-11-27「浮层正常时不注册托盘图标、仅创建失败时兜底」的设计冲突，运行时报 `Tray registration failed`；脚本需与设计对齐，本轮未改
+- `tools\test-tray.ps1` 已与当前托盘设计对齐：浮层正常时不注册常驻图标，强制浮层失败时验证托盘兜底，并保留注册、单实例和退出清理断言；`ExplorerRestart` 仍为 opt-in，本轮未执行该脚本分支。
 
 ## 最近一次验证命令
 
@@ -145,3 +156,16 @@ cargo clippy --all-targets -- -D warnings
 结果（修复点击任务栏应用图标时浮层跟着闪没，2026-12-08）：现象是点任务栏上的应用图标，浮层"跟着图标一起显示和消失"。取证（100 ms 采样 `SHQueryUserNotificationState` + `SHAppBarMessage(ABM_GETSTATE)` + 前台窗口 + 浮层状态）：点击任务栏按钮时系统在 `QUNS_RUNNING_D3D_FULL_SCREEN`(2) 与 `QUNS_ACCEPTS_NOTIFICATIONS`(5) 之间反复闪现，每段 0.3~1.4 秒，期间前台窗口是 `Shell_TrayWnd`；`suppressed()` 把 quns=2 直接当全屏应用，于是每一段闪现都销毁再重建浮层。日志侧证据：`taskbar_hidden reason=suppressed` 累计 516 条，而同一台机器上真实全屏使用远少于此。修复：① `suppressed()` 不再单独采信 `QUNS_RUNNING_D3D_FULL_SCREEN`——任务栏缩略图与切换动画同样走 D3D 合成，该状态必须再用 `fullscreen_foreground()`（前台窗口铺满显示器）佐证；`QUNS_PRESENTATION_MODE` 属用户显式状态，保留直接采信。② 抑制加连续成立门槛 `SUPPRESS_DWELL=1500 ms`（`dwell_elapsed()`），自动隐藏滑出等瞬时抖动不再触发销毁。`cargo test` 78 项（新增 `dwell_needs_continuous_suppression`）、Clippy、Release 607,744 字节通过；`test-overlay-visibility`（新增"任务栏应用图标点击"用例，5 轮 × 4 用例全部 `LongestBlankMs=0`、`taskbar_hidden` 计数不变）、`test-interaction`（三项 Pass、退出 10 ms）、`test-recovery`（两项 Pass，需先把鼠标移离浮层——留在浮层上会被当作左键刷新从而多测一次查询）通过。同时修正回归脚本的任务栏窗口识别：Win11 任务栏是嵌套 XAML，`GetWindow` 逐层遍历会落空，改用 `EnumChildWindows` 平铺枚举，空白带恢复为 318-1705。未验证：Windows 10、真实全屏游戏/视频下抑制是否仍及时、多显示器与五档 DPI。`dist\codex-taskbar.exe` 未替换。
 
 结果（看门狗自愈，2026-12-08 第二轮）：抑制门槛上线后点任务栏应用图标（PI-Desktop）仍闪。30 ms 采样取证：`VIS|1|...`（只剩 1 色）与 `fg=Shell_TrayWnd` 成对出现，7 次空白累计 332 ms，浮层 hwnd 不变、`taskbar_hidden` 不增长——Shell 在前台切换瞬间把任务栏再次提到 topmost 组顶压住浮层，原有前台事件钩子补帧早于 Shell 重新置顶，只能等 5 秒心跳。修复：新增 100 ms 看门狗（`OVERLAY_WATCH_MS`），`covered_by_taskbar()`（正上方第一个相交可见窗口是 `Shell_TrayWnd`）→ `raise()` + 补帧记 `taskbar_relifted`；`is_blank()`（未遮挡但整行一色）→ 补帧记 `taskbar_blank_recovered`；其它窗口（开始菜单、任务栏弹层）在上时不动作。实测：同一 UIA 用例 6 次点击，修复前 `blankTotalMs=3050 worst=2055`，修复后三轮 `173/96`、`91/91`、`176/91`（上界即看门狗周期）；`taskbar_relifted` 累计 3、`taskbar_hidden` 保持 516。资源 60 秒采样：CPU 0.23%（单核）、Working Set 平均 10.19 MiB（+0.5 MiB）。`cargo test` 78 项、Clippy、Release 608,256 字节通过；`test-overlay-visibility` 五用例（新增 UIA 用例）全 `LongestBlankMs=0`、`test-interaction` 三项 Pass（退出 9 ms）、`test-recovery` 两项 Pass。未验证：Windows 10、真实全屏游戏/网页全屏视频、多显示器与五档 DPI、看门狗长时间运行的 GDI 句柄增长。`dist\codex-taskbar.exe` 未替换。
+
+结果（批次 D 最终收口，2026-12-14）：按当前设计完成托盘契约与两项实机验收。`tools\test-tray.ps1` 明确验证浮层正常时不注册常驻图标、强制浮层失败时托盘兜底，并保留注册、单实例、退出清理断言；`ExplorerRestart` 仍为 Not tested。隔离环境使用默认槽、5 个长名称账户和 6 个新增账户，共 12 个账户：正常模式受限宽度实际触发尾部 `+2`，通过账户管理界面隐藏 6 个账户后恢复完整显示且 `+N` 消失；简洁模式 6/12 账户均验证布局、图标、百分比、未知额度 `--`，切回正常模式后 `+2` 恢复。新鲜回归候选 `target\batch-d-final\release\codex-taskbar.exe`（SHA-256 `7A83D6C075E1CB592933D5AB4627FA4253ECAA8922F18CCFF0B56925C8540A88`，766,464 字节）：`cargo test --offline` 109/109、Clippy、Release 通过；托盘五项契约、RPC 13/13、恢复两项、交互三项、浮层五场景、多账户隔离与连接契约通过。多账户隔离首次同进程复跑因残留测试夹具环境变量误用假 CLI 而失败，未计入；清除变量后在独立进程中通过（敏感命中 0、残留 0）。正式 EXE 保持 SHA-256 `A53A91D27FFFEB0D8827047219516C3657408D08220AF5042054433682242661`，正式实例恢复为 PID `29404`；`dist\`、开机启动项和真实账户目录未修改，未发布。批次 D 已冻结并进入日常维护；DPI/屏宽/主题、睡眠唤醒、2 小时稳定性、Windows 10、真实登录/额度、OpenCode Go 正式支持及 Explorer 重启后的托盘恢复分支仍未验证。
+
+结果（批次 D 部署：正式 EXE 替换与实机验收，2026-12-14）：部署前核查确认生产源码最新修改 `12:45:11` 早于已验收候选构建 `12:48:45`，无验收后未验证改动；分支 `master`、HEAD `5cdc8b4`，工作区含批次 B/C/D 未提交改动。独立目录 `target\deploy-d` 重建：`cargo test --offline` 109/109、Clippy `-D warnings`、Release 全部通过，候选 766,464 字节、SHA-256 `802AB85B4DB3DFD8690D3E751A02A36DEB5BADA9F08D6A70C423CC7AE70B8F40`；托盘五项契约（`ExplorerRestart` Not tested）、RPC 13/13、恢复两项、交互三项（查询中退出 9 ms）、浮层五场景 `LongestBlankMs=0`、多账户隔离（敏感命中 0、残留 0）与连接契约均通过。旧正式版 608,256 字节（SHA-256 `A53A91D2…2661`）已备份至 `C:\Users\wy\CodexTaskbar-Backup\20261214-142524\`，仅停止正式 `codex-taskbar.exe`（PID 29404）后替换，替换后哈希与候选一致，替换时间 14:25。实机验收：单实例有效、浮层可见（29 色）、真实额度 5h 71% / Weekly 87% 正常刷新、`WM_CLOSE` 正常退出且无残留 `codex-taskbar.exe`、未新增遗留 `codex.exe` 子进程；开机启动项仍指向原正式路径，`dist\` 未改动，未提交未发布。因授权禁止修改真实 `accounts.json`/Keyring，且正式目录只有默认槽账户，多账户显示与管理（12 行列表、默认账户只读、`+1` 折叠、显隐 1256↔1216、上移/下移、重命名往返）改用同一已部署二进制 + 隔离数据目录实机完成。当前正式进程 PID 4804，批次 D 部署完成并冻结，进入日常维护；正式目录多账户、简洁模式复跑、`-RestartExplorer`、DPI/主题、睡眠唤醒、2 小时稳定性、Windows 10、真实登录与 OpenCode Go 仍未验证。
+
+## 正式版本对应关系（2026-12-14 固化）
+
+- 生产代码提交：`c1aa343`（批次 B/C/D：多账户数据层、托管采集、任务栏账户展示；13 个文件）
+- 测试脚本提交：`8d7eca0`（隔离夹具、连接契约、托盘契约回归；4 个文件）
+- 正式 EXE：`target\release\codex-taskbar.exe`，766,464 字节，SHA-256 `802AB85B4DB3DFD8690D3E751A02A36DEB5BADA9F08D6A70C423CC7AE70B8F40`，替换时间 `2026-12-14 14:25`
+- 旧版备份：`C:\Users\wy\CodexTaskbar-Backup\20261214-142524\codex-taskbar-20261208-A53A91D2.exe`，608,256 字节，SHA-256 `A53A91D27FFFEB0D8827047219516C3657408D08220AF5042054433682242661`
+- `dist\` 仍是 2026-10-12 的旧交付物，未随本次部署更新；需要分发时另行授权打包。
+- 提交为纯本地操作：未推送、未打标签、未修改生产代码、未重新构建、未替换 EXE。

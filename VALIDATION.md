@@ -407,6 +407,150 @@
 - 隔离服务下消息触发原生菜单窗口可见；左键刷新产生实际新查询；没有通知时 60 秒自动查询通过。
 - 模拟 RPC 无响应时退出约 8 ms，未等待完整 30 秒 timeout。
 
+## 2026-12-13 批次 A：多账户认证隔离可行性验证（离线，未进入开发）
+
+环境：Windows 11 家庭版 26200；隔离试验实际运行 `%LOCALAPPDATA%\OpenAI\Codex\bin\5449c1f0f26f1f98\codex.exe`，补验确认其 `--version` 为 `0.167.0-alpha.3.2`，与其 `appServerVersion` 一致；PATH 上的 npm 入口 `0.177.0` 是另一套安装。该轮未修改 `src/`，未登录、未调用真实额度 API、未读取真实凭据内容、未打包、未替换 `dist\`。
+
+### 协议核查（`generate-json-schema --experimental`，空 `CODEX_HOME`，470 个文件）
+
+- `v2/GetAccountParams.json` 仅含 `refreshToken`；`v2/NullableGetAccountRateLimitsParams.json` 仅含 `excludeResetCreditDetails` 与 `supportsLunaReserve`，**均无 accountId/sessionId** —— 协议不支持按账户读取额度，额度读取绑定该实例的活跃认证。
+- `v2/GetAccountResponse.json`：`account` 为 `{type,email,planType,workspaceName}` 或 null，另有 `requiresOpenaiAuth` 与 `workspaceRouting{accountRoutingOverride,backendOrigin,chatgptAccountId}`。生产 `src/codex.rs:341-345` 只哈希 `account` 对象，不含 `workspaceRouting`。
+- `v2/AccountSessionsSwitchParams.json`：`accountId` 官方描述为 "Workspace to select within that login; this is not a user identifier" —— 实验性账户会话是同一登录内的工作区切换，不是多账户额度读取途径。
+- v1 目录无 Account 相关文件；`cli_auth_credentials_store` 不属于 app-server 协议（schema 命中 0 次）。
+
+### 配置键（`--print-startup-config`，不启动服务器）
+
+- `cli_auth_credentials_store` 合法值域 `file|keyring|auto|ephemeral`；非法值 exit 1 并报 "unknown variant `bogus`, expected one of ..."。
+- 本机 `configRequirements.requirements = null`（无托管策略覆盖）。
+
+### 隔离实测（`tools\test-multi-account-isolation.ps1`，5 轮 + 存储模式矩阵 + 并发双实例）
+
+| 场景 | 结果 |
+|---|---|
+| 空 `CODEX_HOME` | `account/read` 返回 `account=null`，10/10 |
+| 含自造假 API key 的 `CODEX_HOME` | 返回 `account.type=apiKey`，证明读取的是该目录凭据而非默认目录 |
+| `account/rateLimits/read` | 全部本地拒绝（RPC `-32600`），未发起网络请求 |
+| 进程残留 | 0（含孙进程枚举） |
+| 敏感命中（stdout + stderr） | 0 |
+| `cli_auth_credentials_store=file` | 读到 `apiKey`（明文 `auth.json`） |
+| `=keyring` | `account=null`（严格不读文件凭据） |
+| `=auto` | **回退到 file**，读到 `apiKey` |
+| `=ephemeral` | `account=null`（不读文件凭据） |
+| 并发双实例（两 home 同时存活） | A=null、B=apiKey，残留 0，无串号 |
+
+耗时（不含真实额度网络查询）：`initialize` 往返 P50 97 ms / P95 256 ms；整轮「启动→查询→退出」P50 111 ms / P95 274 ms；退出 P95 11 ms。
+
+### 回归
+
+`cargo test` 78 passed / 0 failed；`cargo clippy --all-targets -- -D warnings` exit 0；`cargo build --release` exit 0；`tools\test-rpc.ps1` 13/13 Pass。
+
+### 结论与边界
+
+- 结论：按账户注入独立 `CODEX_HOME` 在本机 CLI 上**可行且隔离有效**；按需启动并回收子进程的本地开销（整轮约 0.1–0.3 秒）相对 60 秒调度周期可忽略，无需多账户常驻进程。
+- 边界：上述耗时**不含真实 ChatGPT 额度网络查询**（历史真实探针约 7.16 秒，见 PROGRESS），不能外推为单轮查询耗时。
+- 未定案：凭据存储策略（keyring / file / ephemeral）——本轮只验证读取行为，**写入路径未验证**；`auto` 会静默回退明文，生产实现必须显式指定并处理不可用情形。
+- 架构级约束（待批次 B/C 落实）：子进程必须清理继承的 `OPENAI_API_KEY` 等凭据环境变量，否则默认账户凭据会经环境变量串入隔离 home。
+- 未验证：真实双账户登录与额度正确性、keyring 写入路径与凭据管理器可见性、真实并发额度查询、`CODEX_HOME` 指向不存在目录的行为。
+
+### 批次 A 补验：统一连接入口（离线）
+
+本轮未改 `src/` 或 `dist/`，未读取或复制真实凭据、未启动登录、未调用真实额度 API、未打包。npm 原生 CLI 生成 schema 时清空子进程继承环境，并将 `CODEX_HOME`、用户数据和临时路径指向会话 scratch；未启动采集服务。
+
+- 原生 `0.167.0-alpha.3.2` 与 npm 原生 `0.177.0` 的 schema 均包含浏览器登录和取消：`account/login/start` 的 `chatgpt` 响应有 `authUrl`、`loginId`，取消请求要求 `loginId`。`account/login/completed` 的 `loginId` 是可选字段；只接受匹配当前尝试的非空值，缺失或不匹配不推进，可取消或超时，真实浏览器路径须验证其实际行为。`account/updated` 不代替登录完成或额度验证。OpenCode Go 复用官方只读 usage 路径；现有 WinHTTP 有主机白名单与禁止重定向措施，当前凭据来源仍是环境变量。
+- `tools/test-account-connect-contract.ps1 -SchemaDir <本地生成的 schema 目录>` 对两套 schema 均通过。内存 Mock 覆盖登录关联、先校验后确认和保存、拒绝过期／跨绑定结果、取消重连、双窗口和真实零值、相同数值不合并、断开／失效／重启待核验状态不显示旧额度。Mock 不测试生产连接实现、Win32 输入框、真实 OAuth、密钥库或网络。标准离线回归：78 项、Clippy、Release 均通过；上一轮 RPC 与按需启停测试保留原有版本口径，不重复运行。
+
+### 后续连接验收与真实验证门槛
+
+- 统一「连接账户」入口：Codex 使用官方浏览器；OpenCode Go 用遮蔽输入，仅向官方只读额度地址发送，凭据只写经批准的 Windows 安全存储。新连接先用同一隔离绑定验证额度，再确认归属并保存，随后默认加入任务栏。失败、取消或保存失败不上屏；连接等待不占用常驻采集线程，新增 Codex 采集优先按需启动、回收。
+- 名称允许中文、英文、数字和重名；改名、图标、颜色、排序、显示隐藏不改变认证或快照。保留 5h、Weekly，可按账户配置显示一项或两项；隐藏仅影响显示。重连只替换确认成功的绑定，断开立即停止该账户并拒绝迟到结果；失效提示重连，重启恢复配置后重新核验凭据与归属，不先展示归属未确认的数值。认证、缓存、刷新、异常均按实例隔离；不得自动轮换或规避限制。
+- 获另行授权后，用两个有权访问的 Codex 账户在两个应用托管目录分别完成官方登录，优先验证显式 `keyring` 写入与重启读取，失败不切到明文。保持默认登录与配置不变。分别及并行读取只读额度，对照用户各自官方页面的 5h / Weekly 和重置时刻；重新连接或断开 A 后复查 B；记录含网络的查询耗时和子进程回收。另以两枚授权 OpenCode Go Key 进行同等绑定、读数与重启测试；不同 Key 或相同读数均不能证明额度池独立，缺少服务端归属证据时由用户对照确认，无法确认则不自动加入显示。只记录标签、成功分类、额度及时长，不记录登录 URL、Key、邮箱或账户 ID。
+- 需授权真实浏览器登录、应用隔离目录与指定 Windows 凭据写入、两平台只读额度调用及限定范围的清理。真实验收通过后再进入 B/C/D，批次开发结束后集中回归、一次统一审查，再依授权打包。
+
+### 批次 A：真实 Codex 双账户验证（部分通过）
+
+- `0.167.0-alpha.3.2`：用户在两个独立 `CODEX_HOME` 分别完成官方浏览器登录，两个 CLI 登录进程均退出 `0`。显式使用 `keyring`；登录和查询结束时，未发现预期路径下的 `auth.json`，未读取或复制凭据。两个新 App Server 进程同时存活并分别恢复 ChatGPT 认证，通过只读 RPC 返回不同的 5h/Weekly 数值及重置时刻；随后两个进程均在关闭输入后退出 `0`。未检查全部后代进程，也未做整机重启。
+- 单轮并行探针：从各自启动观察到退出约 9.69/9.62 秒，关闭输入到观察退出约 31/33 毫秒；单进程峰值工作集约 877 MiB，查询结束时私有内存点采样约 18–19 MiB。两种内存指标不互换，不是进程树峰值或长期预算；待复测峰值与并发成本，优先验证串行按需策略。
+- 用户已对照官方页面，确认 A、B 的 5h、Weekly 与重置时间分别匹配。OpenCode Go 实测暂缓；本次复验未注销外部账号或删除 Windows Keyring 条目。
+- 本轮只新增菜单「连接账户 → OpenCode Go（暂未开放）」，灰显项不接入凭据或网络，原启用开关不变。原生菜单定向测试、79 项 Rust 单测、Clippy 和独立目录 Release 构建通过；未打包或替换 `dist/`。
+
+#### 批次 A 剩余隔离复验（同一 CLI，测试工具与正式产品分开）
+
+- 使用会话 scratch 临时探针，以内存绑定表移除 A，只启动 B：新进程恢复 ChatGPT 认证并取得两个额度窗口。恢复 A 原绑定、拒绝重复绑定后，B 的探针缓存对象保持至下一次独立查询；A/B 同时启动仍均通过认证和双窗口查询，两账户结果不同。上述为真实采集配合测试绑定／缓存，不是正式应用已实现绑定、缓存持久化或重新授权。
+- 默认账户：不向默认 `CODEX_HOME` 发命令、不读取配置内容，前后默认 `config.toml` 路径修改时间标记不变，同一既有监控进程仍在；随后被动观察 48 秒见 `cache.json` 更新时间推进，源码只在查询成功路径保存额度缓存。该证据不覆盖全新启动或默认账户本人身份对照。
+- 官方 App Server：隔离空目录下，未知 `loginId` 返回 `notFound`，匹配取消返回 `canceled` 并观察到 1 条匹配的失败通知，重复取消返回 `notFound`。只对测试 CLI 持有的回环监听器发送无授权码、错误 `state` 的合成回调，HTTP 400，未登录；二次 `login/start` 产生新尝试，取消旧尝试返回 `notFound`，取消新尝试后仍未登录且测试进程监听数为 0。离线连接契约复跑通过，覆盖缺失／不匹配通知和取消后的迟到事件；未重放真实授权回调，未覆盖取消与真实授权成功同时发生时的产品状态，也未测正式 UI 超时流程。
+- Win11，本机原生 CLI `0.167.0-alpha.3.2`，清空继承凭据环境、显式 `keyring`，只查询额度、不查询重置明细。单 B：启动至读到握手响应 1433 ms，额度响应 4836 ms，关闭 stdin 至观察退出 36 ms。双 A/B：握手观察值 1531/12172 ms（按顺序读取响应，B 数值包含客户端等待，**不是其独立启动耗时**）；并行发送额度请求后观察约 1437 ms，退出 30/31 ms。CIM 按 PID/创建时间确认观察到的残留均为 0；单、双组最多观察到 2、4 个树内进程，轮询可能漏掉比采样周期更短的后代。
+- 单 B 进程树点采样峰值工作集／私有内存约 885/520 MiB，双组约 1770/1040 MiB（工作集相加可能重复计算共享页）。分阶段复测：`initialize` 已达单 CLI 系统峰值约 877 MiB、树采样约 885/520 MiB；`account/read` 与额度查询阶段约 385/21 MiB。峰值复现并定位于已登录隔离实例初始化窗口，具体 CLI 内部成因未知；不能用查询完成时的低私有内存作峰值预算。见 `PERFORMANCE.md`。
+- 本轮结论：批次 A 的双账户真实查询、测试绑定切换、默认单账户持续查询、取消／异常回调和已观察进程回收具备证据。生产级绑定／缓存、真实迟到授权回调竞态、正式程序退出及长时资源预算未完整验证，不标记全量通过；未启动 B/C/D，未修改正式程序。
+
+### 批次 B：通用账户数据层（仅离线）
+
+- `cargo test --offline --target-dir target\batch-b accounts_tests`：批次 B 定向验证 6 项，覆盖重复迁移、损坏/未知版本、Windows 原子替换失败与中断暂存回收、中文与重名、显示配置及未知字段、缓存错放、坏缓存和归属校验、换绑/删除后阻止过期回包和落盘。
+- 审查修复后，同一目标目录 `cargo test --offline` 全量 85 项通过；`cargo clippy --offline --all-targets -- -D warnings` 及 `cargo build --offline --release` 通过。对该 Release 运行 `tools/test-rpc.ps1 -Exe <构建路径>`：13 项本地假 CLI 回归通过，包括旧 `--probe` 和超时。未启动真实登录、未发真实额度请求、未安装或替换 `dist/`。
+- 上述覆盖是存储与 Mock 回包层；未将新账户运行态接入生产采集或界面，未做 Windows 真实多账户启动/显示验收。C/D 未开始。
+- Reviewer `e3ce113b-673c-4266-87eb-2961db7a9567` 独立审查实际差异，结论有条件通过。处理：坏缓存降级为未命中；每账户限一份缓存，换绑和删除后尝试清理，旧代次不能落盘；同目录固定暂存名下次写入回收；启动告警区分配置无效及 I/O，不引入阻塞重试。已由主 Agent 定向复测，未重复委派。
+
+### 批次 C：托管 Codex 连接与采集（仅离线）
+
+- `cargo test --offline --target-dir target\batch-c managed_` 覆盖 6 项托管定向验证：回调与官方地址准入、独占持久引用、取消与迟到结果、认证失效、暂停／恢复、断开、轮转与独立退避、失败或落盘失败时保留旧绑定。假 CLI 通过真实 stdio 和 Job Object 验证两个隔离目录的不同额度、进程重启恢复、继承认证变量清除、显式 Keyring 参数、明文哨兵拒绝、超时、意外退出和取消后父子进程回收；空标记模拟 Keyring，不使用实际凭据或网络。原生菜单单测验证 Codex 启禁状态及 OpenCode Go 灰显。
+- 全量首次发现 stdout 关闭通知的竞态：唤醒先于发送端释放，退出可能误报为 RPC 超时。修正顺序后，全量 92 项、`cargo clippy --offline --target-dir target\batch-c --all-targets -- -D warnings`、`cargo build --offline --target-dir target\batch-c --release` 均通过。独立 Release 的 `tools/test-rpc.ps1 -Exe <构建路径>` 13 项通过；对两套既有本地 schema 执行 `tools/test-account-connect-contract.ps1` 均通过。
+- Architect `dfb3292a-c225-4573-80e0-b7d6eddb782a` 只读分析完成；Reviewer `1992ad46-65cf-4ebe-9b3c-4a6736e7e3f1` 独立审查有条件通过，无必须修复的代码项；要求补齐架构、验证和进度记录，已处理，未重复委派。
+- 本节为离线轮记录；正式应用实机验收见下一节。
+
+### 批次 C：正式应用真实实机验收（账户 A 全流程，B 作为隔离证据）
+
+环境：Windows 11，候选构建 `target\batch-c\release\codex-taskbar.exe`（SHA-256 `62DD8EF0A0501B367C1D021B73098E7C9DD6FDFF171ED714084F09E64903EAFE`），独立测试数据目录，真实 CLI `C:\Users\wy\AppData\Local\OpenAI\Codex\bin\5449c1f0f26f1f98\codex.exe`，两个 Codex 账户 A、B。本轮未修改生产源码，未打包，未替换正式 EXE；未读取、复制或记录密钥、Token、邮箱与账户 ID。
+
+连接与认证：
+
+- 原生菜单「连接账户 → Codex（浏览器登录）」发起官方浏览器登录，子菜单同时保留灰显的「OpenCode Go（暂未开放）」。A 首次连接 23:38:32 发起、23:42:27 绑定；B 23:43:25 发起、23:45:58 绑定；A 重新连接 09:26:50 发起、09:27:16 绑定。
+- 每次尝试使用新的随机隔离目录；绑定后目录内无 `auth.json`，子进程带显式 keyring 参数。应用未读取凭据文件，未查询或删除 Windows 凭据管理器条目。
+- 应用重启后两个账户均由新进程重新核验并读回额度，未直接展示磁盘旧值。
+
+额度读取（应用读数，未与官方页面对照确认）：
+
+| 账户 | 时间 | 5h 剩余 / 重置 | Weekly 剩余 / 重置 |
+| --- | --- | --- | --- |
+| A | 12-13 23:53 | 94% / 12-14 02:14 | 92% / 12-20 00:53 |
+| A | 12-14 09:27（重连） | 97% / 12-14 10:58 | 91% / 12-20 00:53 |
+| B | 12-13 23:45 | 9% / 12-14 02:59 | 80% / 12-20 09:28 |
+| B | 12-14 09:27 | 100% / 12-14 10:55 | 80% / 12-20 09:28 |
+
+- 两个账户读数不同，隔离成立。A 的读数与默认账户高度一致，是否为同一账户未确认。
+
+暂停、恢复、断开、重新连接：
+
+- 暂停 A：监控关闭，内存与磁盘快照清除，菜单显示「已暂停」且两项额度为「未提供」；B 继续按周期更新（09:25:28）。
+- 恢复 A：立即重新查询并读回相同数值。
+- 断开 A：从配置与缓存移除，隔离目录保留；B 的账户、认证目录与缓存不受影响。
+- 重新连接 A：新绑定读回 97% / 91%；B 的缓存继续更新，认证未受影响。
+
+取消与重复登录：
+
+- 进行中：根菜单出现「等待浏览器认证」与「取消账户连接」，连接入口灰显；实际点击灰显入口无任何效果（无新目录、无新登录进程、无对话框）。
+- 取消：无绑定产生，登录进程与临时 CLI 退出，菜单显示「已取消连接」。取消后约 3 秒内「取消账户连接」仍可见，随后消失，属登录线程收尾延迟。
+
+退出与残留：
+
+- 最终实例关闭后 77 ms 退出，日志记录 `monitor_stopped`，无残留托盘进程、无残留 App Server CLI；此前一次重启退出同样无残留。用户自己的 Codex 进程未被触碰。
+
+默认单账户：
+
+- 候选构建在真实数据目录运行期间（12-13 23:59 至 12-14 09:19），默认账户缓存持续更新（09:18:21，5h 97% / Weekly 91%）并出现 `quota_recovered`。该路径历史日志长期存在间歇失败（HTTP 403、22 秒 `account/read` 超时、一次 `initialize` 10 秒超时），与既有记录一致。
+
+未验证：
+
+- 异常回调与迟到结果无法在不改源码的前提下制造，未验证。
+- 2 小时以上稳定性未做（用户决定不做）。
+- 原生菜单通过可访问性读取条目与状态，未做目视确认。
+- 仅托管账户、不含默认槽的单账户场景未单独测量；默认槽始终运行。
+- Windows 10 未测。
+
+事件与副作用：
+
+- 12-13 23:55:18 系统意外关机（系统事件 6008），隔离实例被整机断电带走，非应用崩溃。
+- 临时改写的开机启动项在随后登录时自动拉起候选构建并使用真实数据目录。真实目录新增 `accounts.json`（迁移，仅默认账户）与一个废弃托管目录 `codex-accounts\868b8b53c75d07defd6f17f80e7a2f15`（含 CLI 状态与 `secrets\codex_auth.age`，无 `auth.json`，未被配置引用）。该目录未删除，待用户决定。
+- 开机启动项已恢复为正式路径，正式构建已重启。批次 D 未开始。
+
 ## 未验证或验证有限
 
 - Windows 10 实机兼容性。
@@ -421,3 +565,126 @@
 - 瞬时 CPU 峰值；资源报告采用有注明窗口的采样。
 
 完整验收尚未完成，不能将以上未验证项视为已通过。
+
+## 批次 D：多账户管理界面与任务栏展示（最终收口，候选构建未替换正式 EXE）
+
+环境与边界：
+
+- Windows 11；最终新鲜回归候选构建 `target\batch-d-final\release\codex-taskbar.exe`，SHA-256 `7A83D6C075E1CB592933D5AB4627FA4253ECAA8922F18CCFF0B56925C8540A88`，766,464 字节。该候选及本轮截图、托盘/浮层夹具产物在验收后删除。
+- 正式 EXE 仍为 `target\release\codex-taskbar.exe`，SHA-256 `A53A91D27FFFEB0D8827047219516C3657408D08220AF5042054433682242661`，608,256 字节；未替换 `target\release`、`dist\` 或开机启动项。
+- 实机使用会话 scratch 下的独立 `LOCALAPPDATA`、`CODEX_TASKBAR_CLI` 离线夹具、`CODEX_TASKBAR_SKIP_BROWSER=1`、`CODEX_TASKBAR_SKIP_STARTUP_REPAIR=1`；未访问正式账户数据目录，未真实登录，未读取真实额度，未清理任何真实账户目录。
+
+### 已实现
+
+- 多账户运行态编辑：名称、图标、颜色、显隐、排序；编辑不改变认证绑定、代次或已核验快照。
+- 原生 Win32 账户管理窗口：列表、名称、图标、颜色、任务栏显隐、排序、暂停/恢复、重新认证、添加、移除；默认登录账户只读，移除只解除应用绑定。
+- 任务栏账户块：正常模式显示图标、名称、5h；简洁模式可省略名称；空间不足先缩短名称，再从尾部折叠为 `+N`；未知额度显示 `--`。
+- 托盘契约：浮层正常时不注册常驻托盘图标；`Taskbar::attach` 失败时注册兜底图标。`CODEX_TASKBAR_FORCE_OVERLAY_FAILURE=1` 仅作为隔离测试 opt-in，默认行为不变。
+
+### 本轮发现并修复
+
+- 颜色红蓝互换：`premultiply` 错把 `COLORREF` 蓝通道写入像素红字节；修正后账户颜色、调色板颜色与自定义文字颜色按设计显示。
+- Windows 11 XAML 任务栏按钮不被窗口类识别，账户块变宽后会压到系统按钮；新增 `free_columns` / `refined_band`，以 `PrintWindow` 像素细化空白带，失败时回退旧几何并按 1 秒节流缓存。
+- 独立审查发现度量宽度求和可能溢出回绕、账户块全部跳过时缺少空内容兜底；两处均已修复并补测试。Reviewer 结论为有条件通过，条件项已处理。
+
+### 自动化测试通过
+
+- `cargo test --offline --target-dir target\batch-d-final`：109 passed、0 failed。
+- `cargo clippy --offline --all-targets --target-dir target\batch-d-final -- -D warnings`：通过。
+- `cargo build --offline --release --target-dir target\batch-d-final`：通过。
+- `tools\test-tray.ps1 -Exe .\target\batch-d-final\release\codex-taskbar.exe`：`OverlayNormalNoTrayIcon`、`OverlayFailureTrayFallback`、`Registration`、`SingleInstance`、`ExitCleanup` 均为 Pass；`ExplorerRestart` 为 Not tested，脚本未以跳过或删除断言换取通过。
+- `tools\test-rpc.ps1`：13/13 Pass；`tools\test-recovery.ps1`：两项 Pass；`tools\test-interaction.ps1`：`NativeMenu`、`LeftClickRefresh`、`AutoRefresh60s` Pass，`PendingRpcShutdownMs=8`。
+- `tools\test-overlay-visibility.ps1`：五场景 Pass，`LongestBlankMs=0`、`MinColors=30`。
+- `tools\test-multi-account-isolation.ps1`：在清除测试夹具环境变量的独立进程中 RESULT Pass，敏感命中 0、残留进程 0；`tools\test-account-connect-contract.ps1`：PASS。一次同进程编排因残留 `CODEX_TASKBAR_CLI=target\rpc-fixture.exe` 误用假 CLI 而失败，该次未计入通过证据。
+
+### 实机验证通过
+
+- 隔离环境含默认槽、5 个长名称托管账户及 6 个新增托管账户，共 12 个账户；全部通过真实账户管理界面操作，未直接改写账户文件。
+- 悬停详情：账户状态、5h 与 Weekly 剩余、重置时刻、最后更新时间；默认平台块详情保持原样。
+- 账户管理窗口：真实鼠标打开；名称编辑与重命名、内置图标与颜色、任务栏显隐、排序、暂停/恢复、重新认证、添加、移除均已操作；默认登录账户只读。
+- 重名账户可按行分别操作，暂停其中一个不影响另一个。
+- 暂停立即清除快照并停止采集，恢复后立即重新查询并恢复读数；移除只解除应用绑定，隔离目录与夹具状态文件保留。
+- 重启后账户、名称、图标、颜色、顺序与显隐持久化，新进程重新核验认证并读回额度。
+- 5 个长名称账户先统一缩短名称；账户块变宽后浮层左边缘仍位于任务栏按钮区右侧，实测按钮右缘约 466、浮层左边缘 478。
+- 12 账户、正常模式、受限任务栏宽度下实际触发尾部 `+2`；浮层为 `490,1053 -> 1638,1075`。通过界面隐藏 `Codex 1` 至 `Codex 6` 后恢复为 `490,1053 -> 1686,1075`，尾部重新显示第 5 个长名称账户及额度，`+N` 消失。
+- 简洁模式 6 账户：宽度由 1196 缩至 397；默认槽未知额度显示 `--`，其余账户显示图标与百分比，文字无重叠。
+- 简洁模式 12 账户：浮层为 `490,1053 -> 1271,1075`；默认槽显示 `--`，其余 11 个账户显示图标与各自 5h 百分比，无重叠或截断。
+- 简洁模式往返：切回正常模式后浮层恢复为 `490,1053 -> 1638,1075`，尾部 `+2` 重新出现。
+- 多账户管理交互最终回归：真实打开管理窗口，真实选择、隐藏、重新显示 6 个账户，真实切换简洁模式并恢复。
+- 正式环境恢复：最终回归后正式进程 PID `29404`，路径为 `target\release\codex-taskbar.exe`；`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CodexTaskbar` 仍指向该正式路径；无候选或夹具进程残留。
+- 收尾时发现任务栏 XAML 合成子窗口再次缺失，正式浮层窗口存在但屏幕区域为单色。经用户一次性授权重启 Explorer 后，任务栏恢复为 9 个子窗口，正式浮层屏幕取样为 30 种颜色。该次重启用于恢复环境；托盘兜底图标在 Explorer 重启后的脚本契约仍为 Not tested。
+- 最终正式环境浮层可见性复跑：五场景 RESULT Pass；最长空白 129 ms（开始菜单开合，阈值 500 ms），其余场景 `LongestBlankMs=0`、`MinColors=29`。该次复跑未重启 Explorer、未改设置。
+
+### 尚未验证
+
+- 托盘兜底图标在 Explorer 重启后的自动恢复路径（`test-tray.ps1 -RestartExplorer` 未执行）。
+- 不同 DPI、不同屏幕宽度、深浅主题未逐一实机验证。
+- 睡眠唤醒和一般浮层重建未在批次 D 单独重做；本次只验证了环境故障后的 Explorer 重启恢复。
+- 2 小时以上稳定性未做；Windows 10 未测。
+- 真实浏览器登录和真实额度读取未在批次 D 执行。
+- 第 7 次隔离账户添加曾超时，未继续重试；现有 12 个账户已满足本轮验收，该超时原因未验证。
+- 批次 C 既有缺口继续保留：A 的读数和重置时刻未最终与官方页面对照；A 是否与默认账户相同未确认；异常回调、迟到结果、仅托管账户单账户场景、原生菜单完整目视和 2 小时以上稳定性未验证。
+- OpenCode Go 真实额度与正式支持状态仍未验证。
+
+### 收口状态
+
+- 批次 D 已冻结，不继续扩展功能，进入日常维护阶段。
+- 该收口阶段未替换正式 EXE、`dist\`、开机启动项和真实账户目录；未发布。正式替换在随后单独授权的一轮完成，见下一节。
+
+## 批次 D 部署：正式 EXE 替换与实机验收（2026-12-14，已授权）
+
+### 部署前核查
+
+- 分支 `master`，HEAD `5cdc8b4`；工作区含批次 B/C/D 未提交改动（12 项修改、10 项新增）。生产源码最新修改时间为 `2026-12-14 12:45:11`，早于已验收候选构建时间 `12:48:45`，未发现验收后新增的未验证源码修改。
+- 旧正式 EXE `target\release\codex-taskbar.exe`：608,256 字节，`2026-12-08 15:58:17`，SHA-256 `A53A91D27FFFEB0D8827047219516C3657408D08220AF5042054433682242661`；运行 PID `29404`；开机启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CodexTaskbar` 指向该路径。
+- 正式账户目录 `C:\Users\wy\AppData\Local\CodexTaskbar` 仅含 1 个默认槽账户（`accounts.json` 250 字节，无绑定），未读取、未修改 `auth.json`、Keyring 或任何认证内容。
+
+### 构建与回归（独立目录 `target\deploy-d`）
+
+- 工具链：`rustc 1.99.0`、`cargo 1.99.0`；未新增依赖，`Cargo.lock` 未变。
+- `cargo test --offline --target-dir target\deploy-d`：109 passed、0 failed。
+- `cargo clippy --offline --all-targets --target-dir target\deploy-d -- -D warnings`：通过。
+- `cargo build --offline --release --target-dir target\deploy-d`：通过；候选 766,464 字节，SHA-256 `802AB85B4DB3DFD8690D3E751A02A36DEB5BADA9F08D6A70C423CC7AE70B8F40`。
+- `tools\test-tray.ps1`：`OverlayNormalNoTrayIcon`、`OverlayFailureTrayFallback`、`Registration`、`SingleInstance`、`ExitCleanup` 均为 Pass；`ExplorerRestart` 为 Not tested。
+- `tools\test-rpc.ps1`：13/13 Pass；`tools\test-recovery.ps1`：两项 Pass；`tools\test-interaction.ps1`：三项 Pass，`PendingRpcShutdownMs=9`。
+- `tools\test-overlay-visibility.ps1`：五场景 Pass，`LongestBlankMs=0`、`MinColors=30`。
+- `tools\test-multi-account-isolation.ps1`：RESULT Pass，敏感命中 0、残留进程 0；`tools\test-account-connect-contract.ps1`：PASS。
+
+### 正式替换
+
+- 旧版备份：`C:\Users\wy\CodexTaskbar-Backup\20261214-142524\codex-taskbar-20261208-A53A91D2.exe`，608,256 字节，SHA-256 与旧正式版一致。
+- 替换前仅停止正式 `codex-taskbar.exe`（PID `29404`）；未停止或修改用户自己的 `codex.exe`。
+- 候选复制到 `target\release\codex-taskbar.exe` 后重新计算 SHA-256 为 `802AB85B4DB3DFD8690D3E751A02A36DEB5BADA9F08D6A70C423CC7AE70B8F40`，与候选一致。
+- 替换时间 `2026-12-14 14:25`；启动后 PID `25584`，重复启动同一 EXE 在 5 秒内退出且实例数保持 1。
+- 实机验收后做过一次正常退出测试并重新启动，当前正式进程 PID `4804`；开机启动项仍指向原正式路径，`dist\` 六个文件未改动。
+
+### 实机验证通过（真实正式环境）
+
+- 单实例、无重复进程；浮层窗口存在且可见，屏幕取样 29 种颜色，矩形 `999,1053 -> 1116,1075`（仅默认槽账户）。
+- 真实额度缓存更新：5h 剩余 71%、Weekly 剩余 87%、可用重置 1；日志无凭据或响应原文。
+- 正常退出：发送 `WM_CLOSE` 后进程在超时内退出，无残留 `codex-taskbar.exe`，且未新增遗留 `codex.exe` 子进程（前后 PID 集合一致：`19920,23092,30356,10352`）。
+
+### 实机验证通过（同一正式二进制 + 隔离数据目录）
+
+- 说明：用户本轮要求“不修改 `accounts.json`、Keyring 和真实认证目录”，而正式数据目录只有默认槽一个账户，因此多账户显示与管理的实机操作在会话 scratch 的隔离 `LOCALAPPDATA`（12 个隔离账户，离线夹具 CLI）上用同一已部署二进制完成。
+- 任务栏账户块：12 个账户时正常模式显示 11 块 + 尾部 `+1`，浮层宽 1256。
+- 账户管理窗口：真实右键浮层菜单 → 点击「账户管理…」打开，列表 12 行；默认账户显示「默认登录，由原有配置管理」且控件只读；其余账户显示图标、名称、5h 与 Weekly 读数及「监控中」。
+- 任务栏显隐：真实点击 `Codex 6` 行并点击「任务栏显示」后，隔离 `accounts.json` 中该账户 `visible=false`，浮层宽度 1256 → 1216；再次点击恢复为 1256。
+- 排序：真实点击「上移」/「下移」后隔离配置中的账户顺序随之改变，并可还原。
+- 重命名：通过控件字符输入后点击「重命名」，隔离 `accounts.json` 中名称由 `Codex 1` 变为 `Codex 1 deploy`，随后还原为 `Codex 1`。使用跨进程 `WM_SETTEXT` 写入时应用读到旧文本，属自动化注入方式限制，不是产品缺陷；改用控件字符输入路径即生效。
+- 关闭管理窗口后浮层恢复正常；隔离实例 `WM_CLOSE` 退出后无残留 `codex-taskbar.exe` 与夹具 CLI 进程。
+
+### 本次未验证
+
+- 正式数据目录下的多账户显示与管理：未在真实 `accounts.json` 新增或修改账户（按授权禁止），因此正式环境只验证了默认槽单账户显示。
+- 简洁模式布局：本轮未复跑（批次 D 收口阶段已在同一源码上验证）。
+- `tools\test-tray.ps1 -RestartExplorer` 托盘恢复分支仍未执行。
+- 不同 DPI、屏幕宽度、深浅主题、睡眠唤醒、2 小时以上稳定性、Windows 10 未验证。
+- 真实浏览器登录与真实额度数值的官方页面比对未在本轮执行。
+
+### 回滚方式
+
+1. 停止当前正式 `codex-taskbar.exe`。
+2. 将 `C:\Users\wy\CodexTaskbar-Backup\20261214-142524\codex-taskbar-20261208-A53A91D2.exe` 复制回 `target\release\codex-taskbar.exe`。
+3. 校验 SHA-256 为 `A53A91D27FFFEB0D8827047219516C3657408D08220AF5042054433682242661`。
+4. 重新启动该路径；`dist\`、开机启动项与账户目录无需改动。
