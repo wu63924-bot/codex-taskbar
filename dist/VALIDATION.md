@@ -1,5 +1,43 @@
 # V1 验证记录
 
+## 2026-12-14 通知图标改为按需临时注册（批次 F 修订）
+
+问题：批次 F 部署后，真实配置 `notifications=true` 导致托盘图标常驻隐藏区。气泡必须经由已注册图标发送（`Shell_NotifyIconW(NIM_MODIFY + NIF_INFO)`），原实现因此在开启提醒时保留常驻图标。用户反馈不希望隐藏区出现图标，同时要求保留低额度提醒。
+
+### 改动
+
+- `tray_needed` 第三参数由 `notifications` 改为 `notice_icon`：开启提醒不再导致常驻图标。
+- 新增 `State.notice_icon`：仅在真正要发一条提醒时置真，`update()` 据此按需注册图标。
+- `notify()` 去掉「未注册图标直接返回」的前置判断；改为发送前临时注册，发送成功后启动 `NOTICE_ICON_TIMER`（30 秒），到时清除 `notice_icon` 并由 `update()` 撤销图标；发送失败则立即撤销。
+- `save_settings` 在关闭提醒时立即清除 `notice_icon`，不等定时器。
+- 浮层创建失败或没有可显示内容时仍保留常驻入口图标，不受本改动影响。
+
+### 已验证
+
+| 项 | 方式 | 结果 |
+|---|---|---|
+| 单元测试 | `cargo test --offline` | 121 passed / 0 failed |
+| 静态检查 | `cargo clippy --all-targets --offline -- -D warnings` | 通过，无警告 |
+| 候选 Release | `cargo build --release --offline --target-dir target/candidate` | 766,464 字节，SHA-256 `AC0C7D7ED07CB24C52CE8EF4E934DD8E3C20D8E9D2C91A0F5E71AEC9AB9EFF8D` |
+| 托盘回归 | `tools/test-tray.ps1 -Exe <候选>` | `NoContentTrayEntry`、`OverlayFailureTrayFallback`、`Registration`、`SingleInstance`、`ExitCleanup` 全部 Pass |
+| 正式部署 | 备份 `BDF672FF…` → 替换 → 启动 | PID 13128，部署哈希 `AC0C7D7E…B9EFF8D` 与候选一致 |
+| **提醒开启且无图标** | 真实配置 `notifications=true`，连续 4 次 `Shell_NotifyIconGetRect` | `tray_icon_present=False`，稳定 |
+| 浮层 | `FindWindow` + `GetWindowRect` | 可见，182×22（两个托管账户渲染） |
+| 真实账户配置 | `accounts.json` LastWriteTime | 19:21:52，未被改写 |
+| 资源 | 运行 60 秒 | 工作集 11.44 MiB、私有内存 1.80 MiB、句柄 157 |
+
+### 行为说明
+
+提醒**真正触发时**（5h 剩余 ≤20% 或 ≤10%），托盘图标会临时出现约 30 秒后自动撤销——这是 Win32 气泡通知的物理前提，无法在不注册图标的情况下发出气泡。额度健康时隐藏区不会有任何图标。
+
+### 配置变更说明
+
+验证时发现 `settings.json` 在 20:31:33 被改为 `notifications=false`（早于本次部署），与用户「不取消低额度提醒」的要求不符。已按要求恢复为 `true`（20:37:44），仅改该字段，其余配置未动。
+
+### 未验证
+
+提醒真正触发时的临时图标出现与 30 秒后撤销未实机验证（当前额度约 92–94%，不会触发低额度阈值）；气泡显示时长与撤销时机是否匹配未验证。
+
 ## 2026-12-14 入口兜底与通知安全（批次 F）：无内容入口、通知越界与去重、管理界面提示、调度冗余
 
 范围：代码、离线验证与隔离实机验证。基线 commit `a3e1109`；未连接真实账户、未替换正式 EXE、未修改真实账户目录与凭据、未提交。正式 EXE `target\release\codex-taskbar.exe` 哈希全程未变；实机验证期间按授权优雅停止并恢复了正式实例（原 PID 12860，恢复后 PID 1564）。

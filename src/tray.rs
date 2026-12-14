@@ -82,6 +82,11 @@ const SUPPRESS_DWELL: Duration = Duration::from_millis(1500);
 const OVERLAY_WATCH_MS: u32 = 100;
 /// 任务栏浮层的兜底校验周期（毫秒）：几何、自动隐藏与全屏状态。
 const TASKBAR_CHECK_MS: u32 = 5000;
+/// 临时通知图标的存活时长（毫秒）：气泡必须经由已注册图标发送，发送后保留这么久再撤销，
+/// 保证气泡显示完整，同时平时不占用托盘隐藏区。
+const NOTICE_ICON_MS: u32 = 30_000;
+/// 临时通知图标的撤销定时器标识。
+const NOTICE_ICON_TIMER: usize = 7;
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
@@ -627,6 +632,9 @@ struct State {
     /// 是否没有任何可显示内容：此时浮层必然隐藏，必须由托盘图标提供操作入口。
     /// 全屏、自动隐藏等暂时性抑制不算无内容，否则图标会随抑制反复闪现。
     no_content: bool,
+    /// 是否正为一条低额度提醒临时保留托盘图标：气泡必须经由已注册图标发送，
+    /// 发送后由 `NOTICE_ICON_TIMER` 撤销；平时为假，不占用托盘隐藏区。
+    notice_icon: bool,
     /// 抑制条件开始成立的时刻：连续成立 `SUPPRESS_DWELL` 后才真正销毁浮层。
     suppressed_since: Option<Instant>,
 }
@@ -637,14 +645,14 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     d.uID = 1;
     d
 }
-/// 是否需要注册托盘图标：浮层创建失败、没有任何可显示内容，或用户开启了低额度提醒。
-/// 开启提醒时必须保留图标，因为通知需要一个已注册的图标才能发送；其余情况只有浮层，
-/// 不常驻图标。浮层被全屏或自动隐藏暂时抑制不改变该判断，图标不会因此闪现。
-fn tray_needed(fallback: bool, no_content: bool, notifications: bool) -> bool {
-    fallback || no_content || notifications
+/// 是否需要注册托盘图标：浮层创建失败、没有任何可显示内容，或正在发送一条低额度提醒。
+/// 提醒需要已注册图标才能发出，因此只在真正发送那一刻临时注册，发送后由定时器撤销；
+/// 其余时间只有浮层，不占用托盘隐藏区。浮层被全屏或自动隐藏暂时抑制不改变该判断。
+fn tray_needed(fallback: bool, no_content: bool, notice_icon: bool) -> bool {
+    fallback || no_content || notice_icon
 }
 fn update(hwnd: HWND, state: &mut State) -> Result<(), String> {
-    let tray_needed = tray_needed(state.tray_fallback, state.no_content, state.settings.notifications);
+    let tray_needed = tray_needed(state.tray_fallback, state.no_content, state.notice_icon);
     if !tray_needed {
         if state.registered {
             unsafe {
@@ -774,10 +782,6 @@ fn notify(hwnd: HWND, state: &mut State) {
     if !state.settings.notifications {
         return;
     }
-    // 通知必须有一个已注册的托盘图标才能发送：未注册时不评估、不置位，图标注册后仍可提醒。
-    if !state.registered {
-        return;
-    }
     // 提醒只跟随首个可见托管账户的 5h：与兜底图标同一账户口径，避免图标未知却按别的账户报警。
     let Some(monitor) = monitor_of(state) else {
         return;
@@ -808,6 +812,13 @@ fn notify(hwnd: HWND, state: &mut State) {
         Notice::Duplicate => return,
         Notice::Send(mask) => mask,
     };
+    // 气泡必须经由已注册的托盘图标发送：按需临时注册，发送成功后由定时器撤销，平时不占用隐藏区。
+    state.notice_icon = true;
+    if update(hwnd, state).is_err() || !state.registered {
+        state.notice_icon = false;
+        let _ = update(hwnd, state);
+        return;
+    }
     let mut d = data(hwnd);
     d.uFlags = NIF_INFO;
     d.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
@@ -821,6 +832,12 @@ fn notify(hwnd: HWND, state: &mut State) {
     // 只有 Windows 接受发送请求后才标记已提醒；失败不置位，下一轮自然重试。
     if unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) } != 0 {
         state.notices.insert(id, (period, mask));
+        unsafe {
+            SetTimer(hwnd, NOTICE_ICON_TIMER, NOTICE_ICON_MS, None);
+        }
+    } else {
+        state.notice_icon = false;
+        let _ = update(hwnd, state);
     }
 }
 unsafe fn append(menu: HMENU, id: usize, text: &str, flags: u32) {
@@ -1001,9 +1018,14 @@ unsafe fn save_settings(hwnd: HWND, state: &mut State, next: crate::storage::Set
     unsafe {
         match crate::storage::save("settings.json", &next) {
             Ok(()) => {
+                // 关闭提醒后不再需要临时通知图标：立刻撤销，不等定时器。
+                let notifications = next.notifications;
                 *state.shared.lock().unwrap() = next.clone();
                 state.settings = next;
                 state.notices.clear();
+                if !notifications {
+                    state.notice_icon = false;
+                }
                 true
             }
             Err(e) => {
@@ -1583,6 +1605,12 @@ unsafe extern "system" fn procedure(
                         crate::storage::log(reason);
                         taskbar_sync(hwnd, state);
                     }
+                } else if wparam == NOTICE_ICON_TIMER {
+                    // 临时通知图标到时撤销：气泡已显示完，隐藏区不留图标。
+                    // 若此时浮层创建失败或没有可显示内容，`update` 会按常驻入口保留它。
+                    KillTimer(hwnd, NOTICE_ICON_TIMER);
+                    state.notice_icon = false;
+                    let _ = update(hwnd, state);
                 } else {
                     let _ = update(hwnd, state);
                 }
@@ -1656,6 +1684,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
             taskbar_x: None,
             tray_fallback: false,
             no_content: false,
+            notice_icon: false,
             suppressed_since: None,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state) as *mut State as isize);
@@ -2248,10 +2277,11 @@ mod tests {
     }
 
     #[test]
-    fn tray_icon_is_needed_without_content_or_with_notifications() {
+    fn tray_icon_is_needed_without_content_or_while_sending_a_notice() {
         assert!(tray_needed(true, false, false), "浮层创建失败必须兜底");
         assert!(tray_needed(false, true, false), "没有可显示内容必须留入口");
-        assert!(tray_needed(false, false, true), "开启提醒需要通知发送入口");
+        assert!(tray_needed(false, false, true), "正在发送提醒时临时注册图标");
+        // 平时不占用托盘隐藏区：只开着提醒、没有提醒要发时不应有图标。
         assert!(!tray_needed(false, false, false), "常规状态只有浮层");
     }
 }
