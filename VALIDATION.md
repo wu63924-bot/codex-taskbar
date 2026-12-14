@@ -1,4 +1,62 @@
 # V1 验证记录
+
+## 2026-12-14 入口兜底与通知安全（批次 F）：无内容入口、通知越界与去重、管理界面提示、调度冗余
+
+范围：代码、离线验证与隔离实机验证。基线 commit `a3e1109`；未连接真实账户、未替换正式 EXE、未修改真实账户目录与凭据、未提交。正式 EXE `target\release\codex-taskbar.exe` 哈希全程未变；实机验证期间按授权优雅停止并恢复了正式实例（原 PID 12860，恢复后 PID 1564）。
+
+### 改动
+
+- 无内容时的操作入口：`taskbar_sync` 在函数开头用同一份 `data`/`accounts` 计算 `no_content`，边沿变化时显式调用 `update()`；`update()` 的图标注册条件由单一 `tray_fallback` 扩展为 `tray_needed(fallback, no_content, notifications)`。全屏、自动隐藏等暂时性抑制不参与 `no_content`，图标不会随抑制闪现。
+- 通知标题越界：新增 `bounded_utf16(text, capacity)`，按 UTF-16 容量截断并保留结尾空字符，末尾若为孤立高代理则退一位；标题与正文统一走该入口，消除 `panic = "abort"` 下的切片越界。
+- 通知去重与发送：去重状态由全局单份 `notice_period`/`notice_mask` 改为按账户的 `BTreeMap<AccountId, (Option<i64>, u8)>`；新增纯函数 `notice_step` 判定 `Reset`/`Duplicate`/`Send`；未注册托盘图标时不评估也不置位；仅在 `Shell_NotifyIconW` 返回成功后才记录已提醒，失败下一轮重试。
+- 托盘注册状态真实性：`update()` 在 `Shell_NotifyIconW` 失败时执行 `NIM_DELETE` 并回滚 `registered`/`icon`/`signature`，避免通知门控依据失真标志。
+- 提醒开关联动：`NOTIFICATIONS` 菜单项保存成功后显式调用 `update()`，使图标注册状态即时跟随开关。
+- 菜单说明：`monitor` 不可用时追加灰化条目「账户存储不可用，无法管理账户」，避免兜底菜单看起来是死路。
+- 管理界面提示：`Ui` 新增 `error` 字段，`notice_text(error, background)` 让用户动作失败原因优先于后台提示；`report` 记录结果并在后续整窗刷新中保留；切换账户与取消连接时清除。新增 `idle_text(has_accounts)` 区分「尚未连接任何托管账户」与「请先选择一个账户」。
+- 零选显示名称：`account_block` 名称条件由 `!settings.compact` 改为 `!settings.compact || account.windows.is_empty()`；有选中窗口时简洁模式仍只显示数值。
+- 调度冗余：移除每轮第二次 `apply_activation`；到点判断改用刷新后重新捕获的 `due`；第二次 `publish` 由 `fetched` 门控，轮首即时发布保留。
+- 死代码清理：`Server::start_with_wake` 删除，`Server::start` 直调 `start_configured(None, None, None)`；`--probe`、旧配置与旧磁盘记录、凭据目录、账户归属核验、历史缓存路径均未改动。
+
+### 已验证（本机，离线）
+
+| 项 | 命令/方式 | 结果 |
+|---|---|---|
+| 单元/集成测试 | `cargo test --offline` | 121 passed / 0 failed（基线 113，新增 8 项） |
+| 静态检查 | `cargo clippy --all-targets --offline -- -D warnings` | 通过，exit 0，无警告 |
+| 候选 Release 构建 | `cargo build --release --offline --target-dir target/candidate` | 通过，765,952 字节，SHA-256 `BDF672FF3E8568DDE2874436B11C3B07C0B7C980FE016A26F0EA52842E714F90` |
+| 正式 EXE 未被触碰 | 构建前后 `Get-FileHash target\release\codex-taskbar.exe` | 一致，`5C849FFEE869DD63907B109D396D8B3ACD4F25BD44BEF6632D0212310B53149E` |
+| 新增断言 | `tray.rs`、`account_ui.rs`、`worker.rs`、`taskbar.rs` | 通知文本容量与代理对、通知去重按周期与阈值、按账户隔离、托盘图标注册谓词、动作错误优先、未选中与无账户文案、零选简洁模式显示名称、有选简洁模式不含名称、手动刷新需用刷新后时钟 |
+| 架构复核 | architect 子 Agent 只读复核（委派 `a5b3b692-36ee-40cd-abfe-7bcd564c40b5`） | 确认 6 条根因全部成立；补充 3 项遗漏（`update()` 失败不回滚注册状态、`monitor` 不可用时菜单仍为死路、回归脚本断言需同步），已全部纳入本批 |
+| 独立审查 | reviewer 子 Agent 审查实际差异（委派 `b44d7fea-d263-4946-89e2-5e677a23248e`） | 结论「有条件通过」：代码层面无必须修复项；唯一条件（`tools/test-tray.ps1` 场景一实机补跑）已于同日完成并通过，见下方实机验证 |
+
+### 已验证：实机（2026-12-14，批次 F）
+
+环境：Windows 11，隔离数据目录 `target\tray-fixture`（无托管账户、OpenCode 关闭）与离线 RPC 夹具；使用候选 EXE `target\candidate\release\codex-taskbar.exe`，未覆盖正式 EXE。
+
+| 项 | 方式 | 结果 |
+|---|---|---|
+| 无内容时有操作入口 | `tools/test-tray.ps1 -Exe <候选>` 场景一 | `NoContentTrayEntry: Pass`：托盘图标注册成功（`Shell_NotifyIconGetRect` 可取），浮层窗口不可见 |
+| 浮层创建失败兜底 | 同脚本场景二（`CODEX_TASKBAR_FORCE_OVERLAY_FAILURE=1`） | `OverlayFailureTrayFallback: Pass`：托盘图标注册、无浮层窗口、日志含 `taskbar_attach_failed fallback=tray` |
+| 托盘注册与退出清理 | 同脚本 | `Registration: Pass`、`ExitCleanup: Pass`：退出后无残留图标 |
+| 单实例保护 | 同脚本 `Assert-SingleInstance` | `SingleInstance: Pass`：第二实例自行退出 |
+| 正式实例停止与恢复 | `PostMessage(WM_CLOSE)` → 等待退出 → 重新启动原 EXE | 原 PID 12860 干净退出、宿主窗口消失；恢复后 PID 1564 运行，EXE 哈希仍为 `5C849FFE…B53149E` |
+
+脚本整体退出码 0。**未启用 `-RestartExplorer`**（该选项会重启 Explorer，按项目规则需先确认桌面工作已保存），故 Explorer 重启恢复未覆盖。
+
+### 未验证
+
+- 气泡通知真实弹出、`NIIF_RESPECT_QUIET_TIME` 生效、128 字符名称截断后的视觉表现：仅单测覆盖缓冲区与代理对，未实机目视。
+- Explorer 重启后图标恢复（`TaskbarCreated` → 定时器 4 重试链）：本轮未执行。
+- 无内容常驻图标的真实点击与右键菜单（含「账户存储不可用」灰化项）、GDI 实测宽度下简洁模式零选与 `+N` 折叠表现、真实多账户同重置时刻的去重互不干扰：均未实机验证。
+- 内存：本批只做测量，未做性能改造。被动采样（185.7 秒、215 次，未手动刷新）主进程工作集 20.68–20.84 MiB、私有内存 3.46–3.85 MiB、句柄 274–283 且首尾一致，未见持续增长；`codex` 子进程私有内存采样峰值约 519 MiB、`conhost` 约 1.2 MiB，峰值位于外部 CLI 内部，削减托盘程序自身分配无法降低它。
+
+### 已知限制
+
+- 提醒仍只跟随首个可见托管账户的 5h（与主图标同一账户口径），多可见账户时其余账户无低额度提醒。
+- 操作失败提示在用户下一次动作或切换账户前持续显示，不会自动衰减。
+- 通知开启时托盘图标常驻，这是 `NIM_MODIFY` 需要已注册图标的物理前提。
+- `resets_at` 由 `None` 变为具体时刻时会重置该账户去重记录，极小概率多提醒一次。
+
 ## 2026-12-14 托管默认显示（批次 E）：旧槽停用与 5h/周窗口选择
 
 范围：仅代码与离线验证。基线 commit `0df81a1`；未连接真实账户、未替换正式 EXE、未修改真实账户目录与凭据、未提交。

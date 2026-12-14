@@ -31,6 +31,8 @@ P6 批次 D 已完成最终收口并冻结（2026-12-14）：托盘测试契约�
 
 2026-12-14 托管默认显示（批次 E）：已停用旧默认 Codex 平台槽——不再构造 `CodexProvider` 槽，`codex::Server` 的 `drain_notifications`/`notified`、旧 `cache.json` 的 `storage::Cache` 格式随之成为死代码并删除；磁盘上的 `legacy_codex` 记录、默认认证与凭据目录未改动，账户管理窗口与托盘不再显示旧槽。worker 每轮先执行托管 `step()` 再进入可选平台槽（OpenCode）与事件等待，避免可选平台同步 HTTPS 把托管首查推迟；托管归属仍须本进程重新核验。`Presentation.windows` 已接入账户管理窗口（“显示 5 小时”“显示本周”两个复选框）与任务栏账户块：新托管账户默认 5h，旧空配置运行态兼容 5h，显式全不选以 `none` 标记持久化并在任务栏只显示图标与名称；托盘兜底图标、tooltip 与额度提醒改为首个托管账户的 5h。当前状态见下方验证记录：仅完成代码、Clippy、单元测试与隔离 Release 构建，**未做实机验证**，未替换正式 EXE、未修改真实账户目录、未提交。
 
+2026-12-14 入口兜底与通知安全（批次 F）：已修复上一轮只读审查发现的缺陷，并通过离线与隔离实机验证——① 没有可显示内容时由托盘图标提供操作入口（全屏、自动隐藏等暂时性抑制不参与判断，图标不闪现）；② 通知标题按 UTF-16 容量安全截断，消除 `panic = "abort"` 下的切片越界；③ 提醒去重按账户隔离，未注册图标时不评估，且仅在 Windows 接受发送后才标记已提醒；④ `update()` 失败时回滚托盘注册状态；⑤ 账户管理界面动作错误优先于后台提示，并区分「尚未连接」与「请先选择账户」；⑥ 简洁模式零选也显示图标＋名称；⑦ 调度去掉重复启用同步、到点判断改用刷新后时钟、无查询时不重复发布；⑧ 删除 `Server::start_with_wake`。`cargo test` 121 passed / 0 failed、Clippy `-D warnings` 通过、候选 Release 765,952 字节（SHA-256 `BDF672FF…E714F90`）；`tools/test-tray.ps1` 用候选 EXE 实机通过（`NoContentTrayEntry`、`OverlayFailureTrayFallback`、`Registration`、`SingleInstance`、`ExitCleanup` 全部 Pass，未启用 `-RestartExplorer`）。**未部署**：正式 EXE 仍为旧版 `5C849FFE…B53149E`，候选保留在 `target\candidate\release\`；实机验证期间按授权优雅停止并恢复了正式实例（PID 12860 → 1564）。气泡通知实机弹出、Explorer 重启恢复、真实多账户同重置时刻去重仍未验证。
+
 ## 已完成并已验证
 
 以下均为实际执行并取得结果，非计划项。

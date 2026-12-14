@@ -3,7 +3,7 @@ param(
   [string]$Exe = "$PSScriptRoot\..\target\release\codex-taskbar.exe"
 )
 # 托盘契约回归：按当前设计分别验证
-#   1) 浮层正常时不注册常驻托盘图标；
+#   1) 没有任何可显示内容时，浮层隐藏且托盘图标提供操作入口；
 #   2) 浮层创建失败时托盘图标兜底；
 #   3) 单实例、托盘注册与退出清理保护不被削弱。
 # 全程使用隔离数据目录与离线夹具，不访问真实账户数据、不做真实登录、不改开机启动项。
@@ -77,16 +77,17 @@ try {
   $env:CODEX_TASKBAR_SKIP_STARTUP_REPAIR = '1'
   $env:CODEX_TASKBAR_SKIP_BROWSER = '1'
 
-  # 场景一：浮层正常 —— 不注册常驻托盘图标。
+  # 场景一：隔离目录没有任何托管账户且 OpenCode 关闭 —— 没有可显示内容。
+  # 浮层必然隐藏，此时必须由托盘图标提供操作入口，否则用户无法添加账户。
   $taskProcess = Start-Process -FilePath $exePath -ArgumentList '--monitor-smoke' -WindowStyle Hidden -PassThru
   Wait-For { [TrayTest]::FindWindow($hostClass, 'Codex Taskbar') -ne [IntPtr]::Zero } 20 '宿主窗口创建'
   $taskWindow = [TrayTest]::FindWindow($hostClass, 'Codex Taskbar')
-  Wait-For {
-    $overlay = [TrayTest]::FindWindow($overlayClass, [NullString]::Value)
-    $overlay -ne [IntPtr]::Zero -and [TrayTest]::IsWindowVisible($overlay)
-  } 20 '浮层窗口出现并可见'
+  Wait-For { [TrayTest]::Present($taskWindow) } 20 '无内容时托盘图标提供入口'
   Start-Sleep -Seconds 2
-  if ([TrayTest]::Present($taskWindow)) { throw '浮层正常时不应注册常驻托盘图标' }
+  $taskOverlay = [TrayTest]::FindWindow($overlayClass, [NullString]::Value)
+  if ($taskOverlay -ne [IntPtr]::Zero -and [TrayTest]::IsWindowVisible($taskOverlay)) {
+    throw '没有可显示内容时浮层不应可见'
+  }
   Assert-SingleInstance $exePath
   Close-Monitor $taskProcess $taskWindow
   if ([TrayTest]::Present($taskWindow)) { throw '退出后仍残留托盘图标' }
@@ -126,7 +127,7 @@ try {
   if ([TrayTest]::Present($taskWindow)) { throw '退出后仍残留托盘图标' }
 
   [pscustomobject]@{
-    OverlayNormalNoTrayIcon = $taskNormal
+    NoContentTrayEntry = $taskNormal
     OverlayFailureTrayFallback = 'Pass'
     Registration = 'Pass'
     SingleInstance = 'Pass'

@@ -98,13 +98,7 @@ pub struct Server {
 
 impl Server {
     pub fn start() -> Result<Self, ProviderError> {
-        Self::start_with_wake(None, None)
-    }
-    pub fn start_with_wake(
-        wake: Option<usize>,
-        stop: Option<Arc<AtomicBool>>,
-    ) -> Result<Self, ProviderError> {
-        Self::start_configured(wake, stop, None)
+        Self::start_configured(None, None, None)
     }
 
     fn start_configured(

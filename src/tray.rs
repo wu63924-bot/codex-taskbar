@@ -1,5 +1,6 @@
 use crate::{
     account_ui::glyph_of,
+    accounts::AccountId,
     codex,
     icon::{self, Icon},
     provider::{QuotaSnapshot, window_kind},
@@ -7,6 +8,7 @@ use crate::{
     worker::{Views, Worker},
 };
 use std::{
+    collections::BTreeMap,
     mem::zeroed,
     ptr::{null, null_mut},
     sync::{Arc, Mutex},
@@ -517,6 +519,16 @@ fn dwell_elapsed(since: &mut Option<Instant>, now: Instant) -> bool {
 
 /// 创建（必要时）并刷新任务栏浮层；创建失败时用托盘图标兜底，避免没有任何入口。
 fn taskbar_sync(hwnd: HWND, state: &mut State) {
+        let now = codex::now();
+        let data = taskbar_data(&state.views, &state.settings, now);
+        let accounts = taskbar_accounts(monitor_of(state).as_ref());
+        // 没有任何可显示内容时浮层必然隐藏：必须由托盘图标提供操作入口，否则用户无法添加账户。
+        // 全屏、自动隐藏等暂时性抑制不算无内容，图标不会随抑制反复闪现。
+        let no_content = data.is_empty() && accounts.is_empty();
+        if state.no_content != no_content {
+            state.no_content = no_content;
+            let _ = update(hwnd, state);
+        }
         // 全屏应用、全屏视频、演示模式或任务栏自动隐藏滑出时不保留浮层：直接销毁窗口，
         // 可同时释放分层窗口位图、字体与显存占用，恢复后按需重建。
         //
@@ -556,9 +568,6 @@ fn taskbar_sync(hwnd: HWND, state: &mut State) {
             state.tray_fallback = false;
             let _ = update(hwnd, state);
         }
-        let now = codex::now();
-        let data = taskbar_data(&state.views, &state.settings, now);
-        let accounts = taskbar_accounts(monitor_of(state).as_ref());
         if let Some(taskbar) = &mut state.taskbar {
             taskbar.sync(&data, &accounts, &state.settings.taskbar, &mut state.taskbar_x);
         }
@@ -607,13 +616,17 @@ struct State {
     worker: Option<Worker>,
     settings: crate::storage::Settings,
     shared: Arc<Mutex<crate::storage::Settings>>,
-    notice_period: Option<i64>,
-    notice_mask: u8,
+    /// 低额度提醒去重：账户 →（重置时刻，已提醒阈值位）。按账户分开记录，
+    /// 避免两个账户共用同一重置时刻时先到者把后到者的提醒吞掉。
+    notices: BTreeMap<AccountId, (Option<i64>, u8)>,
     taskbar: Option<Taskbar>,
     /// 浮层上次的横向位置：内存中保留，跨窗口重建不跳回居中。
     taskbar_x: Option<i32>,
     /// 浮层创建失败时是否已降级为托盘图标（仅作为兜底入口，不作为常规模式）。
     tray_fallback: bool,
+    /// 是否没有任何可显示内容：此时浮层必然隐藏，必须由托盘图标提供操作入口。
+    /// 全屏、自动隐藏等暂时性抑制不算无内容，否则图标会随抑制反复闪现。
+    no_content: bool,
     /// 抑制条件开始成立的时刻：连续成立 `SUPPRESS_DWELL` 后才真正销毁浮层。
     suppressed_since: Option<Instant>,
 }
@@ -624,10 +637,14 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     d.uID = 1;
     d
 }
+/// 是否需要注册托盘图标：浮层创建失败、没有任何可显示内容，或用户开启了低额度提醒。
+/// 开启提醒时必须保留图标，因为通知需要一个已注册的图标才能发送；其余情况只有浮层，
+/// 不常驻图标。浮层被全屏或自动隐藏暂时抑制不改变该判断，图标不会因此闪现。
+fn tray_needed(fallback: bool, no_content: bool, notifications: bool) -> bool {
+    fallback || no_content || notifications
+}
 fn update(hwnd: HWND, state: &mut State) -> Result<(), String> {
-    // 「仅任务栏」模式不注册托盘图标；其余模式常驻。浮层短时被抑制或布局变化不会导致图标闪现。
-    // 常规不注册托盘图标；只有浮层创建失败时才用图标兜底，保证仍有入口可操作。
-    let tray_needed = state.tray_fallback;
+    let tray_needed = tray_needed(state.tray_fallback, state.no_content, state.settings.notifications);
     if !tray_needed {
         if state.registered {
             unsafe {
@@ -672,6 +689,12 @@ fn update(hwnd: HWND, state: &mut State) -> Result<(), String> {
             &d,
         ) == 0
         {
+            // 图标可能已丢失或仍残留：清掉注册状态，下一轮重新添加。
+            // 通知门控依赖该标志真实，标志不实会让提醒一直被判定为"没有发送入口"。
+            Shell_NotifyIconW(NIM_DELETE, &data(hwnd));
+            state.registered = false;
+            state.icon = None;
+            state.signature = (String::new(), false, 0);
             return Err("托盘更新失败".into());
         }
         if !state.registered {
@@ -715,40 +738,89 @@ fn notification_band(remaining: f64) -> u8 {
         0
     }
 }
+/// 按目标缓冲区容量截断 UTF-16 文本：保留结尾空字符，且不留下孤立高代理。
+/// 账户名由用户自由编辑，长度不受通知缓冲区限制；写入前必须收敛，否则切片越界会直接终止进程。
+fn bounded_utf16(text: &str, capacity: usize) -> Vec<u16> {
+    let mut units: Vec<u16> = text.encode_utf16().take(capacity.saturating_sub(1)).collect();
+    if units
+        .last()
+        .is_some_and(|unit| (0xD800..=0xDBFF).contains(unit))
+    {
+        units.pop();
+    }
+    units
+}
+/// 低额度提醒的去重状态机：按（重置时刻，阈值位）判断是否还需要提醒。
+enum Notice {
+    /// 额度回到安全区：清空该账户已提醒记录。
+    Reset,
+    /// 该阈值已经提醒过。
+    Duplicate,
+    /// 需要发送；`mask` 是发送成功后应记录的阈值位。
+    Send(u8),
+}
+fn notice_step(period: Option<i64>, band: u8, seen: (Option<i64>, u8)) -> Notice {
+    // 重置时刻变化说明进入了新的额度周期：已提醒记录作废。
+    let mask = if seen.0 == period { seen.1 } else { 0 };
+    if band == 0 {
+        return Notice::Reset;
+    }
+    if band & !mask == 0 {
+        return Notice::Duplicate;
+    }
+    Notice::Send(mask | band)
+}
 fn notify(hwnd: HWND, state: &mut State) {
     if !state.settings.notifications {
         return;
     }
-    // 提醒只跟随首个托管账户的 5h：与兜底图标同一账户口径，避免图标未知却按别的账户报警。
-    let Some(account) = taskbar_accounts(monitor_of(state).as_ref()).into_iter().next() else {
+    // 通知必须有一个已注册的托盘图标才能发送：未注册时不评估、不置位，图标注册后仍可提醒。
+    if !state.registered {
         return;
-    };
-    let (name, period) = (account.name, account.resets_at);
-    let Some(remaining) = account.remaining else {
-        return;
-    };
-    if state.notice_period != period {
-        state.notice_period = period;
-        state.notice_mask = 0;
     }
+    // 提醒只跟随首个可见托管账户的 5h：与兜底图标同一账户口径，避免图标未知却按别的账户报警。
+    let Some(monitor) = monitor_of(state) else {
+        return;
+    };
+    let Some(account) = monitor
+        .accounts()
+        .into_iter()
+        .find(|account| account.managed && account.visible)
+    else {
+        return;
+    };
+    let (id, name) = (account.id, account.name);
+    let Some(window) = account
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.window(window_kind::FIVE_HOUR))
+    else {
+        return;
+    };
+    let (period, remaining) = (window.resets_at, window.remaining);
     let band = notification_band(remaining);
-    if band == 0 {
-        state.notice_mask = 0;
-        return;
-    }
-    if band & !state.notice_mask == 0 {
-        return;
-    }
-    state.notice_mask |= band;
+    let seen = state.notices.get(&id).copied().unwrap_or((None, 0));
+    let mask = match notice_step(period, band, seen) {
+        Notice::Reset => {
+            state.notices.insert(id, (period, 0));
+            return;
+        }
+        Notice::Duplicate => return,
+        Notice::Send(mask) => mask,
+    };
     let mut d = data(hwnd);
     d.uFlags = NIF_INFO;
     d.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
-    let title = wide(&format!("{} 额度提醒", name));
+    let title = bounded_utf16(&format!("{name} 额度提醒"), d.szInfoTitle.len());
     d.szInfoTitle[..title.len()].copy_from_slice(&title);
-    let message = wide(&format!("5小时剩余：{}", percent(Some(remaining))));
+    let message = bounded_utf16(
+        &format!("5小时剩余：{}", percent(Some(remaining))),
+        d.szInfo.len(),
+    );
     d.szInfo[..message.len()].copy_from_slice(&message);
-    unsafe {
-        Shell_NotifyIconW(NIM_MODIFY, &d);
+    // 只有 Windows 接受发送请求后才标记已提醒；失败不置位，下一轮自然重试。
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) } != 0 {
+        state.notices.insert(id, (period, mask));
     }
 }
 unsafe fn append(menu: HMENU, id: usize, text: &str, flags: u32) {
@@ -931,8 +1003,7 @@ unsafe fn save_settings(hwnd: HWND, state: &mut State, next: crate::storage::Set
             Ok(()) => {
                 *state.shared.lock().unwrap() = next.clone();
                 state.settings = next;
-                state.notice_period = None;
-                state.notice_mask = 0;
+                state.notices.clear();
                 true
             }
             Err(e) => {
@@ -973,6 +1044,10 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
             append(m, REFRESH, "立即刷新", MF_STRING);
             append(m, DETAILS, "额度详情", MF_STRING);
             append_managed_menu(m, &managed, monitor.is_some());
+            if monitor.is_none() {
+                // 存储不可用时账户管理必然灰化：说明原因，避免兜底菜单看起来是死路。
+                append(m, 0, "账户存储不可用，无法管理账户", MF_STRING | MF_GRAYED);
+            }
             append(
                 m,
                 ACCOUNTS,
@@ -1224,7 +1299,10 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
             NOTIFICATIONS => {
                 let mut next = state.settings.clone();
                 next.notifications = !next.notifications;
-                save_settings(hwnd, state, next);
+                if save_settings(hwnd, state, next) {
+                    // 提醒开关决定是否需要托盘图标作为通知发送入口。
+                    let _ = update(hwnd, state);
+                }
             }
             ENABLE_OPENCODE => {
                 let mut next = state.settings.clone();
@@ -1572,12 +1650,12 @@ pub fn run(smoke: bool) -> Result<(), String> {
             worker: None,
             settings,
             shared: shared.clone(),
-            notice_period: None,
-            notice_mask: 0,
+            notices: BTreeMap::new(),
             taskbar: None,
             // 浮层横向位置在内存里跨重建保留：退出全屏或 Explorer 重启后不跳回居中。
             taskbar_x: None,
             tray_fallback: false,
+            no_content: false,
             suppressed_since: None,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state) as *mut State as isize);
@@ -2121,5 +2199,59 @@ mod tests {
         assert!(tip.contains("OpenCode Go"));
         // 没有托管账户时仍回退平台槽数值，保持仅 OpenCode 场景不变。
         assert_eq!(icon_text(&platform, &[], &settings, 101), "··");
+    }
+
+    #[test]
+    fn notification_text_fits_buffer_and_keeps_surrogate_pairs() {
+        // 128 个汉字远超通知缓冲区：截断后必须给结尾空字符留位，否则写入越界会终止进程。
+        let long = "额".repeat(128);
+        let units = bounded_utf16(&format!("{long} 额度提醒"), 64);
+        assert!(units.len() <= 63);
+        // 截断点落在代理对中间时必须退一位，不能留下孤立高代理。
+        let emoji = "😀".repeat(40);
+        let units = bounded_utf16(&emoji, 64);
+        assert!(units.len() <= 63);
+        assert_eq!(units.len() % 2, 0);
+        assert!(!units.last().is_some_and(|unit| (0xD800..=0xDBFF).contains(unit)));
+        // 空文本与短文本原样保留，不额外补位。
+        assert!(bounded_utf16("", 64).is_empty());
+        assert_eq!(bounded_utf16("abc", 64), vec![b'a' as u16, b'b' as u16, b'c' as u16]);
+    }
+
+    #[test]
+    fn notice_step_dedupes_by_period_and_band() {
+        // 首次跌破 20%：需要提醒。
+        assert!(matches!(notice_step(Some(10), 1, (None, 0)), Notice::Send(1)));
+        // 同一周期同一阈值已提醒：不再重复。
+        assert!(matches!(notice_step(Some(10), 1, (Some(10), 1)), Notice::Duplicate));
+        // 继续跌破 10%：仍要提醒，并记录更低的阈值位。
+        assert!(matches!(notice_step(Some(10), 3, (Some(10), 1)), Notice::Send(3)));
+        // 额度回到安全区：清空已提醒记录。
+        assert!(matches!(notice_step(Some(10), 0, (Some(10), 3)), Notice::Reset));
+        // 新的重置周期：旧记录作废。
+        assert!(matches!(notice_step(Some(20), 1, (Some(10), 1)), Notice::Send(1)));
+    }
+
+    #[test]
+    fn notice_state_is_isolated_per_account() {
+        let a = AccountId::try_from("a".repeat(32)).unwrap();
+        let b = AccountId::try_from("b".repeat(32)).unwrap();
+        let mut notices: BTreeMap<AccountId, (Option<i64>, u8)> = BTreeMap::new();
+        // 账户 A 提醒后只写自己的键。
+        notices.insert(a, (Some(10), 1));
+        // 账户 B 重置时刻相同但没有记录：仍需提醒，不会被 A 吞掉。
+        let seen = notices.get(&b).copied().unwrap_or((None, 0));
+        assert!(matches!(notice_step(Some(10), 1, seen), Notice::Send(1)));
+        // 账户 A 同一周期同一阈值已提醒。
+        let seen = notices.get(&a).copied().unwrap_or((None, 0));
+        assert!(matches!(notice_step(Some(10), 1, seen), Notice::Duplicate));
+    }
+
+    #[test]
+    fn tray_icon_is_needed_without_content_or_with_notifications() {
+        assert!(tray_needed(true, false, false), "浮层创建失败必须兜底");
+        assert!(tray_needed(false, true, false), "没有可显示内容必须留入口");
+        assert!(tray_needed(false, false, true), "开启提醒需要通知发送入口");
+        assert!(!tray_needed(false, false, false), "常规状态只有浮层");
     }
 }

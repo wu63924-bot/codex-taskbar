@@ -262,11 +262,14 @@ fn run(c: Arc<Control>, hwnd: usize) {
                 }
             }
         }
+        // 到点判断用刷新后的时间：手动刷新刚设置的截止时间不能被本轮开头捕获的旧时间挡住。
+        let due = Instant::now();
+        let mut fetched = false;
         for slot in slots.iter_mut() {
-            apply_activation(slot, &settings, now);
-            if !should_fetch(slot, now) {
+            if !should_fetch(slot, due) {
                 continue;
             }
+            fetched = true;
             slot.last_query = Instant::now();
             match slot.provider.fetch(&ctx) {
                 Ok(output) => {
@@ -324,7 +327,10 @@ fn run(c: Arc<Control>, hwnd: usize) {
                 }
             }
         }
-        c.publish(hwnd, views_of(&slots));
+        // 平台槽本轮没有查询时视图未变：只保留本轮开头的即时发布，避免重复唤醒界面。
+        if fetched {
+            c.publish(hwnd, views_of(&slots));
+        }
         if c.stop.load(Ordering::Acquire) {
             break;
         }
@@ -566,5 +572,19 @@ mod tests {
         assert_eq!(views.platforms.len(), 1);
         assert_eq!(views.platforms[0].id, "a");
         assert_eq!(views.platforms[0].view.error.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn deadline_set_after_capture_needs_a_fresh_clock() {
+        // 手动刷新把截止时间设为本轮捕获之后的时刻：用旧时间判断会漏掉，
+        // 用户点「立即刷新」就要白等一个周期。调度必须用刷新后的时间判断是否到点。
+        // 用固定偏移而不是连续取时钟，避免时钟粒度粗时两次取值相同导致断言不稳定。
+        let captured = Instant::now();
+        let after = captured + Duration::from_nanos(1);
+        let mut state = slot("mock", Rc::new(RefCell::new(0)), captured + Duration::from_secs(60));
+        assert!(!should_fetch(&state, captured));
+        state.deadline = after;
+        assert!(!should_fetch(&state, captured), "旧时间会漏判");
+        assert!(should_fetch(&state, after), "刷新后的时间才能命中");
     }
 }

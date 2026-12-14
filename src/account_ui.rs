@@ -92,6 +92,22 @@ struct Ui {
     selected: Option<usize>,
     /// 列表内容签名：内容未变时不重建列表框，避免打断鼠标操作与滚动位置。
     signature: String,
+    /// 最近一次用户动作的失败原因：优先于后台状态提示，避免刚写入就被整窗刷新覆盖。
+    error: Option<&'static str>,
+}
+
+/// 提示栏文案：用户动作失败的原因优先于后台状态提示。
+fn notice_text<'a>(error: Option<&'a str>, background: Option<&'a str>) -> &'a str {
+    error.or(background).unwrap_or("")
+}
+
+/// 没有选中账户时的状态行：有账户但未选中与完全没有账户是两回事。
+fn idle_text(has_accounts: bool) -> &'static str {
+    if has_accounts {
+        "请先选择一个账户"
+    } else {
+        "尚未连接任何托管账户"
+    }
 }
 
 fn scale(value: i32, dpi: u32) -> i32 {
@@ -173,7 +189,7 @@ unsafe fn show(ui: &Ui, hwnd: HWND) {
     unsafe {
         let Some(account) = ui.selected.and_then(|index| ui.accounts.get(index)) else {
             set_text(hwnd, NAME, "");
-            set_text(hwnd, STATUS, "尚未连接任何托管账户");
+            set_text(hwnd, STATUS, idle_text(!ui.accounts.is_empty()));
             SendMessageW(GetDlgItem(hwnd, SHOW_FIVE), BM_SETCHECK, 0, 0);
             SendMessageW(GetDlgItem(hwnd, SHOW_WEEKLY), BM_SETCHECK, 0, 0);
             return;
@@ -216,7 +232,7 @@ unsafe fn status(ui: &Ui, hwnd: HWND) {
     unsafe {
         match ui.selected.and_then(|index| ui.accounts.get(index)) {
             Some(account) => set_text(hwnd, STATUS, &status_text(account)),
-            None => set_text(hwnd, STATUS, "尚未连接任何托管账户"),
+            None => set_text(hwnd, STATUS, idle_text(!ui.accounts.is_empty())),
         }
     }
 }
@@ -276,7 +292,7 @@ unsafe fn refresh(ui: &mut Ui, hwnd: HWND, keep: Option<AccountId>, fill: bool) 
                 0,
             );
         }
-        set_text(hwnd, NOTICE, menu.notice.unwrap_or(""));
+        set_text(hwnd, NOTICE, notice_text(ui.error, menu.notice));
         enable(ui, hwnd, menu.pending);
         if fill {
             show(ui, hwnd);
@@ -286,9 +302,11 @@ unsafe fn refresh(ui: &mut Ui, hwnd: HWND, keep: Option<AccountId>, fill: bool) 
     }
 }
 
-unsafe fn report(hwnd: HWND, result: Result<(), &'static str>) {
+unsafe fn report(ui: &mut Ui, hwnd: HWND, result: Result<(), &'static str>) {
     unsafe {
-        if let Err(error) = result {
+        // 记录到界面状态：后续整窗刷新必须继续显示，不能被后台提示覆盖。
+        ui.error = result.err();
+        if let Some(error) = ui.error {
             set_text(hwnd, NOTICE, error);
         }
     }
@@ -309,8 +327,11 @@ unsafe fn command(ui: &mut Ui, hwnd: HWND, id: i32, code: u32) {
         match id {
             LIST if code == LBN_SELCHANGE => {
                 ui.selected = selected_index(hwnd, LIST);
-                let pending = ui.monitor.menu().pending;
-                enable(ui, hwnd, pending);
+                // 切换账户后上一条操作错误不再适用：清掉并恢复后台提示。
+                ui.error = None;
+                let menu = ui.monitor.menu();
+                set_text(hwnd, NOTICE, menu.notice.unwrap_or(""));
+                enable(ui, hwnd, menu.pending);
                 show(ui, hwnd);
             }
             ICON if code == CBN_SELCHANGE => {
@@ -321,7 +342,7 @@ unsafe fn command(ui: &mut Ui, hwnd: HWND, id: i32, code: u32) {
                     Some(glyph) => ui.monitor.set_icon(account_id, icon_of(glyph)),
                     None => Err("图标选项无效"),
                 };
-                report(hwnd, result);
+                report(ui, hwnd, result);
                 after(ui, hwnd, Some(account_id));
             }
             COLOR if code == CBN_SELCHANGE => {
@@ -332,13 +353,14 @@ unsafe fn command(ui: &mut Ui, hwnd: HWND, id: i32, code: u32) {
                     Some(color) => ui.monitor.set_color(account_id, color),
                     None => Err("颜色选项无效"),
                 };
-                report(hwnd, result);
+                report(ui, hwnd, result);
                 after(ui, hwnd, Some(account_id));
             }
             VISIBLE => {
                 let Some(account_id) = account_id else { return };
                 let checked = SendMessageW(GetDlgItem(hwnd, VISIBLE), BM_GETCHECK, 0, 0) != 0;
-                report(hwnd, ui.monitor.set_visible(account_id, checked));
+                let result = ui.monitor.set_visible(account_id, checked);
+                report(ui, hwnd, result);
                 after(ui, hwnd, Some(account_id));
             }
             SHOW_FIVE | SHOW_WEEKLY => {
@@ -350,19 +372,22 @@ unsafe fn command(ui: &mut Ui, hwnd: HWND, id: i32, code: u32) {
                 if SendMessageW(GetDlgItem(hwnd, SHOW_WEEKLY), BM_GETCHECK, 0, 0) != 0 {
                     windows.push(window_kind::WEEKLY.to_string());
                 }
-                report(hwnd, ui.monitor.set_windows(account_id, windows));
+                let result = ui.monitor.set_windows(account_id, windows);
+                report(ui, hwnd, result);
                 after(ui, hwnd, Some(account_id));
             }
             RENAME => {
                 let Some(account_id) = account_id else { return };
                 let name = text_of(hwnd, NAME);
-                report(hwnd, ui.monitor.rename(account_id, name.trim()));
+                let result = ui.monitor.rename(account_id, name.trim());
+                report(ui, hwnd, result);
                 after(ui, hwnd, Some(account_id));
             }
             UP | DOWN => {
                 let Some(account_id) = account_id else { return };
                 let delta = if id == UP { -1 } else { 1 };
-                report(hwnd, ui.monitor.move_account(account_id, delta));
+                let result = ui.monitor.move_account(account_id, delta);
+                report(ui, hwnd, result);
                 after(ui, hwnd, Some(account_id));
             }
             TOGGLE => {
@@ -372,7 +397,8 @@ unsafe fn command(ui: &mut Ui, hwnd: HWND, id: i32, code: u32) {
                 } else {
                     Change::Resume
                 };
-                report(hwnd, ui.monitor.change(account_id, action));
+                let result = ui.monitor.change(account_id, action);
+                report(ui, hwnd, result);
                 after(ui, hwnd, Some(account_id));
             }
             REMOVE => {
@@ -385,20 +411,24 @@ unsafe fn command(ui: &mut Ui, hwnd: HWND, id: i32, code: u32) {
                     MB_YESNO | MB_ICONWARNING,
                 );
                 if confirmed == IDYES {
-                    report(hwnd, ui.monitor.change(account_id, Change::Disconnect));
+                    let result = ui.monitor.change(account_id, Change::Disconnect);
+                    report(ui, hwnd, result);
                     after(ui, hwnd, None);
                 }
             }
             REAUTH => {
                 let Some(account_id) = account_id else { return };
-                report(hwnd, ui.monitor.connect(Some(account_id)));
+                let result = ui.monitor.connect(Some(account_id));
+                report(ui, hwnd, result);
                 after(ui, hwnd, Some(account_id));
             }
             ADD => {
                 if ui.monitor.menu().pending {
                     ui.monitor.cancel();
+                    ui.error = None;
                 } else {
-                    report(hwnd, ui.monitor.connect(None));
+                    let result = ui.monitor.connect(None);
+                    report(ui, hwnd, result);
                 }
                 after(ui, hwnd, account_id);
             }
@@ -637,6 +667,7 @@ pub fn open(owner: HWND, monitor: Arc<Monitor>) {
             accounts: Vec::new(),
             selected: None,
             signature: String::new(),
+            error: None,
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ui as isize);
         build(hwnd, dpi);
@@ -688,5 +719,18 @@ mod tests {
         values.sort_unstable();
         values.dedup();
         assert_eq!(values.len(), COLORS.len() - 1);
+    }
+
+    #[test]
+    fn action_error_takes_precedence_over_background_notice() {
+        assert_eq!(notice_text(Some("保存失败"), Some("账户已连接")), "保存失败");
+        assert_eq!(notice_text(None, Some("账户已连接")), "账户已连接");
+        assert_eq!(notice_text(None, None), "");
+    }
+
+    #[test]
+    fn idle_status_distinguishes_empty_from_unselected() {
+        assert_eq!(idle_text(false), "尚未连接任何托管账户");
+        assert_eq!(idle_text(true), "请先选择一个账户");
     }
 }

@@ -231,7 +231,8 @@ fn account_block(account: &AccountData, cap: Option<usize>, settings: &TaskbarSe
         gap: 0,
         color,
     }];
-    if !settings.compact {
+    // 零选时没有任何数值可显示：简洁模式也保留名称，否则账户块只剩图标，无法区分是哪个账户。
+    if !settings.compact || account.windows.is_empty() {
         let name = match cap {
             Some(cap) => shorten(&account.name, cap),
             None => account.name.clone(),
@@ -2230,6 +2231,7 @@ mod tests {
         data.windows = vec![];
         let cells = fit_accounts(&[data], &TaskbarSettings::default(), 96, &Fixed(10), 1000);
         assert_eq!(texts(&cells), ["○", "工作"]);
+        // 零选时简洁模式同样保留名称：没有数值可显示，只剩图标无法区分账户。
         let mut compact = account("工作", Some(97.0));
         compact.windows = vec![];
         let cells = fit_accounts(
@@ -2242,7 +2244,23 @@ mod tests {
             &Fixed(10),
             1000,
         );
-        assert_eq!(texts(&cells), ["○"]);
+        assert_eq!(texts(&cells), ["○", "工作"]);
+    }
+
+    #[test]
+    fn compact_account_block_with_selection_omits_name() {
+        // 有选中窗口时简洁模式仍只显示数值，避免把名称带回来破坏简洁语义。
+        let cells = fit_accounts(
+            &[account("工作", Some(97.0))],
+            &TaskbarSettings {
+                compact: true,
+                ..Default::default()
+            },
+            96,
+            &Fixed(10),
+            1000,
+        );
+        assert_eq!(texts(&cells), ["○", "97%"]);
     }
 
     #[test]
