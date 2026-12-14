@@ -1,4 +1,137 @@
 # V1 验证记录
+
+## 2026-12-14 入口兜底与通知安全（批次 F）：无内容入口、通知越界与去重、管理界面提示、调度冗余
+
+范围：代码、离线验证与隔离实机验证。基线 commit `a3e1109`；未连接真实账户、未替换正式 EXE、未修改真实账户目录与凭据、未提交。正式 EXE `target\release\codex-taskbar.exe` 哈希全程未变；实机验证期间按授权优雅停止并恢复了正式实例（原 PID 12860，恢复后 PID 1564）。
+
+### 改动
+
+- 无内容时的操作入口：`taskbar_sync` 在函数开头用同一份 `data`/`accounts` 计算 `no_content`，边沿变化时显式调用 `update()`；`update()` 的图标注册条件由单一 `tray_fallback` 扩展为 `tray_needed(fallback, no_content, notifications)`。全屏、自动隐藏等暂时性抑制不参与 `no_content`，图标不会随抑制闪现。
+- 通知标题越界：新增 `bounded_utf16(text, capacity)`，按 UTF-16 容量截断并保留结尾空字符，末尾若为孤立高代理则退一位；标题与正文统一走该入口，消除 `panic = "abort"` 下的切片越界。
+- 通知去重与发送：去重状态由全局单份 `notice_period`/`notice_mask` 改为按账户的 `BTreeMap<AccountId, (Option<i64>, u8)>`；新增纯函数 `notice_step` 判定 `Reset`/`Duplicate`/`Send`；未注册托盘图标时不评估也不置位；仅在 `Shell_NotifyIconW` 返回成功后才记录已提醒，失败下一轮重试。
+- 托盘注册状态真实性：`update()` 在 `Shell_NotifyIconW` 失败时执行 `NIM_DELETE` 并回滚 `registered`/`icon`/`signature`，避免通知门控依据失真标志。
+- 提醒开关联动：`NOTIFICATIONS` 菜单项保存成功后显式调用 `update()`，使图标注册状态即时跟随开关。
+- 菜单说明：`monitor` 不可用时追加灰化条目「账户存储不可用，无法管理账户」，避免兜底菜单看起来是死路。
+- 管理界面提示：`Ui` 新增 `error` 字段，`notice_text(error, background)` 让用户动作失败原因优先于后台提示；`report` 记录结果并在后续整窗刷新中保留；切换账户与取消连接时清除。新增 `idle_text(has_accounts)` 区分「尚未连接任何托管账户」与「请先选择一个账户」。
+- 零选显示名称：`account_block` 名称条件由 `!settings.compact` 改为 `!settings.compact || account.windows.is_empty()`；有选中窗口时简洁模式仍只显示数值。
+- 调度冗余：移除每轮第二次 `apply_activation`；到点判断改用刷新后重新捕获的 `due`；第二次 `publish` 由 `fetched` 门控，轮首即时发布保留。
+- 死代码清理：`Server::start_with_wake` 删除，`Server::start` 直调 `start_configured(None, None, None)`；`--probe`、旧配置与旧磁盘记录、凭据目录、账户归属核验、历史缓存路径均未改动。
+
+### 已验证（本机，离线）
+
+| 项 | 命令/方式 | 结果 |
+|---|---|---|
+| 单元/集成测试 | `cargo test --offline` | 121 passed / 0 failed（基线 113，新增 8 项） |
+| 静态检查 | `cargo clippy --all-targets --offline -- -D warnings` | 通过，exit 0，无警告 |
+| 候选 Release 构建 | `cargo build --release --offline --target-dir target/candidate` | 通过，765,952 字节，SHA-256 `BDF672FF3E8568DDE2874436B11C3B07C0B7C980FE016A26F0EA52842E714F90` |
+| 正式 EXE 未被触碰 | 构建前后 `Get-FileHash target\release\codex-taskbar.exe` | 一致，`5C849FFEE869DD63907B109D396D8B3ACD4F25BD44BEF6632D0212310B53149E` |
+| 新增断言 | `tray.rs`、`account_ui.rs`、`worker.rs`、`taskbar.rs` | 通知文本容量与代理对、通知去重按周期与阈值、按账户隔离、托盘图标注册谓词、动作错误优先、未选中与无账户文案、零选简洁模式显示名称、有选简洁模式不含名称、手动刷新需用刷新后时钟 |
+| 架构复核 | architect 子 Agent 只读复核（委派 `a5b3b692-36ee-40cd-abfe-7bcd564c40b5`） | 确认 6 条根因全部成立；补充 3 项遗漏（`update()` 失败不回滚注册状态、`monitor` 不可用时菜单仍为死路、回归脚本断言需同步），已全部纳入本批 |
+| 独立审查 | reviewer 子 Agent 审查实际差异（委派 `b44d7fea-d263-4946-89e2-5e677a23248e`） | 结论「有条件通过」：代码层面无必须修复项；唯一条件（`tools/test-tray.ps1` 场景一实机补跑）已于同日完成并通过，见下方实机验证 |
+
+### 已验证：实机（2026-12-14，批次 F）
+
+环境：Windows 11，隔离数据目录 `target\tray-fixture`（无托管账户、OpenCode 关闭）与离线 RPC 夹具；使用候选 EXE `target\candidate\release\codex-taskbar.exe`，未覆盖正式 EXE。
+
+| 项 | 方式 | 结果 |
+|---|---|---|
+| 无内容时有操作入口 | `tools/test-tray.ps1 -Exe <候选>` 场景一 | `NoContentTrayEntry: Pass`：托盘图标注册成功（`Shell_NotifyIconGetRect` 可取），浮层窗口不可见 |
+| 浮层创建失败兜底 | 同脚本场景二（`CODEX_TASKBAR_FORCE_OVERLAY_FAILURE=1`） | `OverlayFailureTrayFallback: Pass`：托盘图标注册、无浮层窗口、日志含 `taskbar_attach_failed fallback=tray` |
+| 托盘注册与退出清理 | 同脚本 | `Registration: Pass`、`ExitCleanup: Pass`：退出后无残留图标 |
+| 单实例保护 | 同脚本 `Assert-SingleInstance` | `SingleInstance: Pass`：第二实例自行退出 |
+| 正式实例停止与恢复 | `PostMessage(WM_CLOSE)` → 等待退出 → 重新启动原 EXE | 原 PID 12860 干净退出、宿主窗口消失；恢复后 PID 1564 运行，EXE 哈希仍为 `5C849FFE…B53149E` |
+
+脚本整体退出码 0。**未启用 `-RestartExplorer`**（该选项会重启 Explorer，按项目规则需先确认桌面工作已保存），故 Explorer 重启恢复未覆盖。
+
+### 已验证：正式部署（2026-12-14，批次 F）
+
+经用户授权后执行：备份 → 优雅停止 → 替换 → 启动，全程未触碰真实账户配置与凭据。
+
+| 项 | 方式 | 结果 |
+|---|---|---|
+| 旧版备份 | 停止后复制 `target\release\codex-taskbar.exe` | `C:\Users\wy\CodexTaskbar-Backup\20261214-202036\codex-taskbar-5C849FFE.exe`，SHA-256 与原文件一致 |
+| 停止正式实例 | `PostMessage(WM_CLOSE)` → 等待退出 | PID 1564 干净退出 |
+| 替换 | 复制已实测候选到 `target\release` | 部署后哈希 `BDF672FF3E8568DDE2874436B11C3B07C0B7C980FE016A26F0EA52842E714F90`，与 `test-tray.ps1` 实测的候选字节一致 |
+| 启动 | `Start-Process` | PID 18932，宿主窗口创建 |
+| 浮层 | `FindWindow` + `GetWindowRect` | 可见；启动 16 秒 150×22，137 秒 182×22（两个托管账户核验后渲染） |
+| 单实例 | 再启动一次同 EXE | 第二实例自行退出，进程数保持 1 |
+| 托盘图标 | `Shell_NotifyIconGetRect` | 存在。真实配置 `notifications=true`，按新逻辑开启提醒必须保留图标作为通知发送通道——预期行为 |
+| 真实账户配置 | `accounts.json` LastWriteTime | 19:21:52，早于部署 20:20:36，**未被改写** |
+| 采集 | `account-cache\` | 两个托管账户缓存分别于 20:22:08、20:23:03 写入；日志自启动后无失败条目 |
+| 资源 | 运行 137 秒 | 工作集 17.09 MiB、私有内存 2.44 MiB、句柄 221、线程 3；无残留子进程 |
+
+未目视核对浮层内容与通知气泡；托盘菜单实际点击未验证。
+
+
+### 内存测量与结论（批次 F 第三批）
+
+范围：**只测量，未做任何性能改造**。测量对象为正在运行的正式实例（PID 1564，旧版 `5C849FFE…`）；看门狗与账户快照构建逻辑在新旧版本中一致，结论对候选版本同样适用。
+
+#### 峰值来源：外部 CLI
+
+被动采样 150 秒（240 次，未手动刷新），按进程名拆分后代进程：
+
+| 进程 | 私有内存峰值 | 工作集峰值 | 句柄峰值 |
+|---|---:|---:|---:|
+| `codex` | 约 519 MiB | 约 533 MiB | 395 |
+| `conhost` | 约 1.2 MiB | 约 7 MiB | 99 |
+
+结论：峰值完全在外部 Codex CLI 进程内部。削减托盘程序自身分配**无法**降低它；把 CLI 改为常驻也不在授权范围内。
+
+#### 空闲开销：看门狗读屏自检
+
+隔离微基准（临时工具，与 `src/taskbar.rs` 的 `displayed_blank` 同构：建 DC、建 DIB、BitBlt、全量扫描、释放）：
+
+| 尺寸 | 单次耗时 |
+|---|---:|
+| 116×22 | 6.4301 ms |
+| 400×22 | 6.4547 ms |
+| 800×22 | 6.4575 ms |
+| 1600×40 | 6.4483 ms |
+
+开销几乎不随尺寸变化，说明成本在固定部分（`GetDC`／`CreateCompatibleDC`／`CreateDIBSection`／`BitBlt` 建立与释放），不在像素扫描。若按 100 ms 周期满速运行，约占单核 6.4%。
+
+实际运行测量（91 秒，819 个 100 ms 窗口，浮层在 **819/819 全部可见**）：
+
+| 指标 | 结果 |
+|---|---:|
+| 进程总 CPU | 265.6 ms，占单核 0.295% |
+| 单窗口平均 CPU | 0.324 ms |
+| CPU ≥ 3 ms 的窗口 | 17 / 819 |
+| 单窗口最大 CPU | 15.6 ms |
+
+按满速读屏推算应约为 6.4% 单核，实测仅 0.295%，相差约 20 倍；CPU ≥ 3 ms 的窗口每秒不足 0.2 个。结论：**读屏自检在实测环境中并未按 10 Hz 运行**——`is_blank()` 在 `covered_above()` 判定有窗口遮挡时直接返回，不进入读屏。
+
+#### 资源稳定性
+
+120 秒、1427 次采样（70 ms 间隔）：私有内存 1.84–2.86 MiB、工作集 11.9–16.3 MiB、句柄 155–202、线程 2–8；GDI 对象 10 秒内 319 次采样中 316 次为 11、3 次为 14，USER 对象 10–21。**未见持续增长，DIB 创建与释放未造成 GDI 泄漏。**
+
+#### 账户快照重复构建
+
+每轮 UPDATE 仍构建 3 次（`taskbar_sync`、`update`、`notify` 各一次）。按调度频率推算：2 个托管账户、60 秒周期 → 约每 30 秒一轮，91 秒窗口内约 9 次构建。**未单独隔离单次构建耗时**；即便按单次 1 ms 计，也只占该窗口 265 ms 总量的约 3%。
+
+#### 结论与决定
+
+按批次方案「只有 CPU、私有内存或 GDI 开销有实测改善，且浮层空白恢复没有变慢，才保留改动」：
+
+- **不调整看门狗周期**。实测环境中读屏几乎不触发（0.295% 单核），而空白恢复正是浮层不长期空白的关键；缩短或延长周期只会用当前可忽略的成本换取更慢的空白恢复。
+- **不做任何内存改造**。主程序私有内存 1.84–2.86 MiB 已接近下限；峰值在外部 CLI，不在本程序可控范围。
+- **记录潜在最坏情况**：若浮层可见且上方无任何遮挡窗口，读屏自检按 10 Hz 满速运行约需单核 6.4%。当前环境未观察到该状态；若后续在多屏、高 DPI 或不同任务栏布局下出现，可优先考虑降低读屏频率而非缩小检测矩形（成本与尺寸无关）。
+- **未改动任何代码**，无需回滚。
+### 未验证
+
+- 气泡通知真实弹出、`NIIF_RESPECT_QUIET_TIME` 生效、128 字符名称截断后的视觉表现：仅单测覆盖缓冲区与代理对，未实机目视。
+- Explorer 重启后图标恢复（`TaskbarCreated` → 定时器 4 重试链）：本轮未执行。
+- 无内容常驻图标的真实点击与右键菜单（含「账户存储不可用」灰化项）、GDI 实测宽度下简洁模式零选与 `+N` 折叠表现、真实多账户同重置时刻的去重互不干扰：均未实机验证。
+- 内存：测量已完成，结论见下方「内存测量与结论（批次 F 第三批）」；本批未做任何性能改造。
+
+### 已知限制
+
+- 提醒仍只跟随首个可见托管账户的 5h（与主图标同一账户口径），多可见账户时其余账户无低额度提醒。
+- 操作失败提示在用户下一次动作或切换账户前持续显示，不会自动衰减。
+- 通知开启时托盘图标常驻，这是 `NIM_MODIFY` 需要已注册图标的物理前提。
+- `resets_at` 由 `None` 变为具体时刻时会重置该账户去重记录，极小概率多提醒一次。
+
 ## 2026-12-14 托管默认显示（批次 E）：旧槽停用与 5h/周窗口选择
 
 范围：仅代码与离线验证。基线 commit `0df81a1`；未连接真实账户、未替换正式 EXE、未修改真实账户目录与凭据、未提交。

@@ -43,6 +43,25 @@
 
 脚本整体退出码 0。**未启用 `-RestartExplorer`**（该选项会重启 Explorer，按项目规则需先确认桌面工作已保存），故 Explorer 重启恢复未覆盖。
 
+### 已验证：正式部署（2026-12-14，批次 F）
+
+经用户授权后执行：备份 → 优雅停止 → 替换 → 启动，全程未触碰真实账户配置与凭据。
+
+| 项 | 方式 | 结果 |
+|---|---|---|
+| 旧版备份 | 停止后复制 `target\release\codex-taskbar.exe` | `C:\Users\wy\CodexTaskbar-Backup\20261214-202036\codex-taskbar-5C849FFE.exe`，SHA-256 与原文件一致 |
+| 停止正式实例 | `PostMessage(WM_CLOSE)` → 等待退出 | PID 1564 干净退出 |
+| 替换 | 复制已实测候选到 `target\release` | 部署后哈希 `BDF672FF3E8568DDE2874436B11C3B07C0B7C980FE016A26F0EA52842E714F90`，与 `test-tray.ps1` 实测的候选字节一致 |
+| 启动 | `Start-Process` | PID 18932，宿主窗口创建 |
+| 浮层 | `FindWindow` + `GetWindowRect` | 可见；启动 16 秒 150×22，137 秒 182×22（两个托管账户核验后渲染） |
+| 单实例 | 再启动一次同 EXE | 第二实例自行退出，进程数保持 1 |
+| 托盘图标 | `Shell_NotifyIconGetRect` | 存在。真实配置 `notifications=true`，按新逻辑开启提醒必须保留图标作为通知发送通道——预期行为 |
+| 真实账户配置 | `accounts.json` LastWriteTime | 19:21:52，早于部署 20:20:36，**未被改写** |
+| 采集 | `account-cache\` | 两个托管账户缓存分别于 20:22:08、20:23:03 写入；日志自启动后无失败条目 |
+| 资源 | 运行 137 秒 | 工作集 17.09 MiB、私有内存 2.44 MiB、句柄 221、线程 3；无残留子进程 |
+
+未目视核对浮层内容与通知气泡；托盘菜单实际点击未验证。
+
 
 ### 内存测量与结论（批次 F 第三批）
 
