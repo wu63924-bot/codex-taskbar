@@ -253,15 +253,77 @@ fn display_edits_persist_without_touching_binding_or_snapshot() {
 }
 
 #[test]
-fn legacy_accounts_are_listed_but_not_editable() {
+fn legacy_account_is_hidden_from_management_and_read_only() {
     let temp = Temp::new();
     let m = temp.monitor();
-    let all = m.accounts();
-    assert_eq!(all.len(), 1);
-    assert!(!all[0].managed);
+    let legacy = {
+        let s = m.state.lock().unwrap();
+        s.book.accounts()[0].id()
+    };
+    // 旧默认槽记录仍留在磁盘上，但不再作为管理界面与任务栏入口。
+    assert!(m.accounts().is_empty());
     assert!(m.menu().accounts.is_empty());
-    assert!(m.rename(all[0].id, "改名").is_err());
-    assert!(m.set_visible(all[0].id, false).is_err());
-    assert!(m.move_account(all[0].id, 1).is_err());
-    assert_eq!(m.accounts()[0].name, all[0].name);
+    // 旧槽仍不可编辑：显示属性写入要求托管绑定。
+    assert!(m.rename(legacy, "改名").is_err());
+    assert!(m.set_visible(legacy, false).is_err());
+    assert!(m.set_windows(legacy, vec![window_kind::FIVE_HOUR.into()]).is_err());
+    assert!(m.move_account(legacy, 1).is_err());
+    assert!(temp.monitor().accounts().is_empty());
+}
+
+#[test]
+fn empty_window_selection_runtime_defaults_to_five_hour() {
+    let temp = Temp::new();
+    let m = temp.monitor();
+    let mut presentation = {
+        let s = m.state.lock().unwrap();
+        s.book.accounts()[0].presentation().clone()
+    };
+    presentation.windows.clear();
+    assert_eq!(
+        presentation_windows(&presentation),
+        vec![window_kind::FIVE_HOUR.to_string()]
+    );
+    presentation.windows = vec![window_kind::WEEKLY.into()];
+    assert_eq!(
+        presentation_windows(&presentation),
+        vec![window_kind::WEEKLY.to_string()]
+    );
+    presentation.windows = vec![NO_WINDOW.to_string()];
+    assert!(presentation_windows(&presentation).is_empty());
+    // 手改磁盘出现混合标记时按剩余真实窗口处理，不整体当成“全不选”。
+    presentation.windows = vec![NO_WINDOW.to_string(), window_kind::WEEKLY.into()];
+    assert_eq!(
+        presentation_windows(&presentation),
+        vec![window_kind::WEEKLY.to_string()]
+    );
+    presentation.windows = vec![
+        window_kind::FIVE_HOUR.into(),
+        window_kind::WEEKLY.into(),
+    ];
+    assert_eq!(presentation_windows(&presentation).len(), 2);
+}
+
+#[test]
+fn manual_refresh_pulls_only_healthy_accounts_forward() {
+    let temp = Temp::new();
+    let m = temp.monitor();
+    let a = complete(&m, stage(&m, None), 55.0, 1);
+    let b = complete(&m, stage(&m, None), 44.0, 2);
+    {
+        let mut s = m.state.lock().unwrap();
+        s.schedules.get_mut(&a).unwrap().due = Instant::now() + Duration::from_secs(55);
+        let failing = s.schedules.get_mut(&b).unwrap();
+        failing.failures = 1;
+        failing.due = Instant::now() + Duration::from_secs(300);
+    }
+    m.refresh();
+    let s = m.state.lock().unwrap();
+    // 健康账户被提前，失败中的账户保留原退避，刷新按钮不能绕过等待。
+    assert!(s.schedules[&a].due <= Instant::now());
+    assert!(s.schedules[&b].due > Instant::now() + Duration::from_secs(200));
+    drop(s);
+    // 关闭后刷新是安全空操作。
+    m.shutdown();
+    m.refresh();
 }

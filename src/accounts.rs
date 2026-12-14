@@ -255,7 +255,11 @@ impl AccountBook {
             icon: Icon::Platform,
             color: None,
             visible: true,
-            windows: vec![],
+            windows: if credential == CredentialRef::Managed {
+                vec![crate::provider::window_kind::FIVE_HOUR.into()]
+            } else {
+                vec![]
+            },
             metadata: Metadata::new(),
         };
         if !presentation.valid() {

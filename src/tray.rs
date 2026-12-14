@@ -240,10 +240,22 @@ fn icon_kind<'a>(settings: &'a crate::storage::Settings, platform: &str) -> &'a 
         .filter(|kind| supported_windows(platform).contains(kind))
         .unwrap_or_else(|| default_window(platform))
 }
-/// 图标文本：单平台与改造前逐字一致，多平台按平台顺序每平台一行。
-fn icon_text(views: &Views, settings: &crate::storage::Settings, now: u64) -> String {
+/// 图标文本：有平台槽时按平台顺序每平台一行；没有平台槽时只反映首个托管账户的 5h。
+fn icon_text(
+    views: &Views,
+    accounts: &[AccountData],
+    settings: &crate::storage::Settings,
+    now: u64,
+) -> String {
+    // 托管账户是默认额度来源：兜底图标只反映首个托管账户的 5h，没有托管账户时才回退平台槽。
+    if let Some(account) = accounts.first() {
+        return match account.remaining {
+            Some(value) => format!("{:.0}", value.floor()),
+            None => "--".into(),
+        };
+    }
     if views.platforms.is_empty() {
-        return View::default().text_for(default_window("codex"), now);
+        return "--".into();
     }
     views
         .platforms
@@ -252,8 +264,14 @@ fn icon_text(views: &Views, settings: &crate::storage::Settings, now: u64) -> St
         .collect::<Vec<_>>()
         .join("\n")
 }
-/// 任一平台处于错误或缓存状态时，图标带告警条。
-fn icon_stale(views: &Views, now: u64) -> bool {
+/// 首个托管账户缺少 5h 数值即按未知处理；没有托管账户时回退平台槽的失败/过期判定。
+fn icon_stale(views: &Views, accounts: &[AccountData], now: u64) -> bool {
+    if let Some(account) = accounts.first() {
+        return account.remaining.is_none();
+    }
+    if views.platforms.is_empty() {
+        return true;
+    }
     views.platforms.iter().any(|platform| {
         let view = &platform.view;
         view.error.is_some()
@@ -315,15 +333,36 @@ fn fit(lines: &[String]) -> String {
     }
     kept.join("\n")
 }
-/// 组合 Tooltip：单平台与改造前逐字一致；多平台先给每个平台一行摘要，再展开首个平台明细，
-/// 这样即使突破提示上限被截断，两个平台的核心数值也总在前面。
-fn views_tooltip(views: &Views, now: u64) -> String {
+/// 组合 Tooltip：有托管账户时先列账户（5h/周，与兜底图标口径一致），再补平台摘要；
+/// 没有托管账户时沿用单平台逐字一致、多平台摘要优先的原有逻辑。
+fn views_tooltip(views: &Views, accounts: &[AccountData], now: u64) -> String {
+    if !accounts.is_empty() {
+        let mut lines: Vec<String> = accounts
+            .iter()
+            .map(|account| {
+                format!(
+                    "{}：5h {} · 周 {}",
+                    account.name,
+                    percent(account.remaining),
+                    percent(account.weekly)
+                )
+            })
+            .collect();
+        for platform in &views.platforms {
+            lines.push(format!(
+                "{}：{}",
+                platform_label(platform.id),
+                platform.view.summary(now)
+            ));
+        }
+        return fit(&lines);
+    }
     let Some(primary) = views.platforms.first() else {
-        return "Codex Usage".into();
+        return "尚未连接托管账户".into();
     };
     let mut lines = Vec::with_capacity(views.platforms.len() * 4 + 8);
     if views.platforms.len() == 1 {
-        lines.push("Codex Usage".to_string());
+        lines.push(format!("{} 额度", platform_label(primary.id)));
         lines.extend(primary.view.tooltip_lines(now));
         return fit(&lines);
     }
@@ -400,13 +439,7 @@ fn taskbar_data(views: &Views, settings: &crate::storage::Settings, now: u64) ->
             order.push(platform.id);
         }
     }
-    // Views 为空表示 worker 尚未发布：仍按启用平台给出占位，避免浮层完全不出现。
-    if order.is_empty() {
-        order.push("codex");
-        if settings.opencode_enabled {
-            order.push("opencode");
-        }
-    }
+    // 没有平台槽时不再伪造默认平台占位：旧默认槽已停用，额度只由托管账户提供。
     let mut data = Vec::new();
     for id in order {
         if !taskbar.shows(id) {
@@ -465,6 +498,7 @@ fn taskbar_accounts(monitor: Option<&Arc<crate::managed::Monitor>>) -> Vec<Accou
                 name: account.name,
                 glyph: glyph_of(account.icon),
                 color: account.color,
+                windows: account.windows,
                 remaining: five.map(|w| w.remaining),
                 weekly: weekly.map(|w| w.remaining),
                 resets_at: five.and_then(|w| w.resets_at),
@@ -607,8 +641,13 @@ fn update(hwnd: HWND, state: &mut State) -> Result<(), String> {
     }
     let now = codex::now();
     let size = tray_size(hwnd);
-    let stale = icon_stale(&state.views, now);
-    let signature = (icon_text(&state.views, &state.settings, now), stale, size);
+    let accounts = taskbar_accounts(monitor_of(state).as_ref());
+    let stale = icon_stale(&state.views, &accounts, now);
+    let signature = (
+        icon_text(&state.views, &accounts, &state.settings, now),
+        stale,
+        size,
+    );
     let replacement = if state.icon.is_none() || signature != state.signature {
         Some(icon::render(&signature.0, size, stale)?)
     } else {
@@ -618,7 +657,7 @@ fn update(hwnd: HWND, state: &mut State) -> Result<(), String> {
     d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     d.uCallbackMessage = CALLBACK;
     d.hIcon = replacement.as_ref().or(state.icon.as_ref()).unwrap().0;
-    let tip: Vec<u16> = views_tooltip(&state.views, now)
+    let tip: Vec<u16> = views_tooltip(&state.views, &accounts, now)
         .encode_utf16()
         .take(TIP_LIMIT)
         .collect();
@@ -680,14 +719,12 @@ fn notify(hwnd: HWND, state: &mut State) {
     if !state.settings.notifications {
         return;
     }
-    let Some((period, remaining)) = state
-        .views
-        .view("codex")
-        .filter(|view| view.error.is_none() && !view.unverified_cache)
-        .and_then(|view| view.usable(codex::now()))
-        .and_then(|s| s.window(window_kind::FIVE_HOUR))
-        .map(|w| (w.resets_at, w.remaining))
-    else {
+    // 提醒只跟随首个托管账户的 5h：与兜底图标同一账户口径，避免图标未知却按别的账户报警。
+    let Some(account) = taskbar_accounts(monitor_of(state).as_ref()).into_iter().next() else {
+        return;
+    };
+    let (name, period) = (account.name, account.resets_at);
+    let Some(remaining) = account.remaining else {
         return;
     };
     if state.notice_period != period {
@@ -706,7 +743,7 @@ fn notify(hwnd: HWND, state: &mut State) {
     let mut d = data(hwnd);
     d.uFlags = NIF_INFO;
     d.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
-    let title = wide(&format!("{} 额度提醒", platform_label("codex")));
+    let title = wide(&format!("{} 额度提醒", name));
     d.szInfoTitle[..title.len()].copy_from_slice(&title);
     let message = wide(&format!("5小时剩余：{}", percent(Some(remaining))));
     d.szInfo[..message.len()].copy_from_slice(&message);
@@ -924,9 +961,7 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
             let state = &*pointer;
             let now = codex::now();
             let single = state.views.platforms.len() <= 1;
-            if state.views.platforms.is_empty() {
-                append(m, 0, "Codex Usage", MF_STRING | MF_GRAYED);
-            }
+            // 旧默认槽已停用：没有平台槽时不显示占位标题，账户条目单独成组。
             for (index, platform) in state.views.platforms.iter().enumerate() {
                 if index > 0 {
                     append(m, 0, "", MF_SEPARATOR);
@@ -1653,9 +1688,9 @@ mod tests {
         let mut v = codex_view(27, 100);
         v.error = Some("更新失败".into());
         assert_eq!(v.text_for(window_kind::FIVE_HOUR, 101), "73");
-        assert!(views_tooltip(&views(vec![("codex", v.clone())]), 101).contains("缓存"));
+        assert!(views_tooltip(&views(vec![("codex", v.clone())]), &[], 101).contains("缓存"));
         assert_eq!(v.text_for(window_kind::FIVE_HOUR, 1901), "--");
-        assert!(views_tooltip(&views(vec![("codex", v)]), 1901).contains("过期"));
+        assert!(views_tooltip(&views(vec![("codex", v)]), &[], 1901).contains("过期"));
     }
 
     #[test]
@@ -1725,7 +1760,7 @@ mod tests {
             error: Some("认证失效（HTTP 401），请在 Codex 重新登录".into()),
             unverified_cache: true,
         };
-        let tip = views_tooltip(&views(vec![("codex", v)]), 1790924764);
+        let tip = views_tooltip(&views(vec![("codex", v)]), &[], 1790924764);
         assert!(tip.lines().nth(2).unwrap().starts_with("缓存更新："));
         // Cache time must survive native truncation even when an error is present.
         let visible = String::from_utf16_lossy(&tip.encode_utf16().take(127).collect::<Vec<_>>());
@@ -1738,13 +1773,14 @@ mod tests {
     }
 
     #[test]
-    fn single_platform_tooltip_keeps_original_title() {
+    fn single_platform_tooltip_titles_the_platform() {
         let view = ok(snapshot(&[
             (window_kind::FIVE_HOUR, 98.0, Some(1795748415)),
             (window_kind::WEEKLY, 78.0, Some(1796214972)),
         ]));
-        let tip = views_tooltip(&views(vec![("codex", view)]), 101);
-        assert!(tip.starts_with("Codex Usage\n"));
+        let tip = views_tooltip(&views(vec![("codex", view)]), &[], 101);
+        // 旧默认槽停用后标题跟随实际平台，不再固定写 "Codex Usage"。
+        assert!(tip.starts_with("Codex 额度\n"));
         assert!(tip.contains("5小时剩余：98%"));
         assert!(tip.contains("本周剩余：78%"));
         assert!(!tip.contains("本月剩余"));
@@ -1762,7 +1798,7 @@ mod tests {
             (window_kind::MONTHLY, 91.0, None),
         ]));
         let all = views(vec![("codex", codex), ("opencode", opencode)]);
-        let tip = views_tooltip(&all, 101);
+        let tip = views_tooltip(&all, &[], 101);
         let lines: Vec<&str> = tip.lines().collect();
         assert_eq!(lines[0], "Codex：5小时 98% · 本周 78%");
         assert_eq!(lines[1], "OpenCode Go：5小时 85% · 本周 62% · 本月 91%");
@@ -1778,9 +1814,17 @@ mod tests {
             "opencode",
             ok(snapshot(&[(window_kind::FIVE_HOUR, 85.0, None)])),
         )]);
-        assert!(views_tooltip(&only, 101).starts_with("Codex Usage\n"));
-        assert_eq!(views_tooltip(&Views::default(), 101), "Codex Usage");
-        assert!(views_tooltip(&only, 1901).contains("过期"));
+        assert!(
+            views_tooltip(&only, &[], 101)
+                .lines()
+                .next()
+                .is_some_and(|line| line.starts_with("OpenCode Go"))
+        );
+        assert_eq!(
+            views_tooltip(&Views::default(), &[], 101),
+            "尚未连接托管账户"
+        );
+        assert!(views_tooltip(&only, &[], 1901).contains("过期"));
         assert_eq!(
             only.platforms[0].view.text_for(window_kind::FIVE_HOUR, 101),
             "85"
@@ -1798,7 +1842,7 @@ mod tests {
             "codex",
             ok(snapshot(&[(window_kind::FIVE_HOUR, 98.0, None)])),
         )]);
-        assert_eq!(icon_text(&single, &settings, 101), "98");
+        assert_eq!(icon_text(&single, &[], &settings, 101), "98");
         let both = views(vec![
             (
                 "codex",
@@ -1817,9 +1861,11 @@ mod tests {
             ),
         ]);
         // Codex 默认五小时、OpenCode Go 默认本月；两行顺序与平台顺序一致。
-        assert_eq!(icon_text(&both, &settings, 101), "98\n15");
-        assert!(!icon_stale(&both, 101));
-        assert_eq!(icon_text(&Views::default(), &settings, 101), "··");
+        assert_eq!(icon_text(&both, &[], &settings, 101), "98\n15");
+        assert!(!icon_stale(&both, &[], 101));
+        // 没有平台槽也没有托管账户：图标只显示未知，不再回退到旧默认槽占位。
+        assert_eq!(icon_text(&Views::default(), &[], &settings, 101), "--");
+        assert!(icon_stale(&Views::default(), &[], 101));
         let errored = views(vec![
             (
                 "codex",
@@ -1834,8 +1880,8 @@ mod tests {
                 },
             ),
         ]);
-        assert!(icon_stale(&errored, 101));
-        assert_eq!(icon_text(&errored, &settings, 101), "98\n!");
+        assert!(icon_stale(&errored, &[], 101));
+        assert_eq!(icon_text(&errored, &[], &settings, 101), "98\n!");
         let pending = views(vec![
             (
                 "codex",
@@ -1843,7 +1889,7 @@ mod tests {
             ),
             ("opencode", View::default()),
         ]);
-        assert_eq!(icon_text(&pending, &settings, 101), "98\n··");
+        assert_eq!(icon_text(&pending, &[], &settings, 101), "98\n··");
     }
 
     #[test]
@@ -1872,7 +1918,7 @@ mod tests {
         ] {
             settings.icon_windows.insert(platform.into(), kind.into());
         }
-        assert_eq!(icon_text(&both, &settings, 101), "78\n67");
+        assert_eq!(icon_text(&both, &[], &settings, 101), "78\n67");
         // 不支持的窗口名回退到平台默认窗口，非法值不参与渲染。
         let mut broken = crate::storage::Settings::default();
         broken
@@ -1883,7 +1929,7 @@ mod tests {
             .insert("opencode".into(), "week".into());
         assert_eq!(icon_kind(&broken, "codex"), window_kind::FIVE_HOUR);
         assert_eq!(icon_kind(&broken, "opencode"), window_kind::MONTHLY);
-        assert_eq!(icon_text(&both, &broken, 101), "98\n15");
+        assert_eq!(icon_text(&both, &[], &broken, 101), "98\n15");
     }
 
     #[test]
@@ -1974,11 +2020,18 @@ mod tests {
     #[test]
     fn taskbar_data_degrades_without_snapshot() {
         let settings = crate::storage::Settings::default();
-        let empty = taskbar_data(&Views::default(), &settings, 200);
-        assert_eq!(empty.len(), 1);
-        assert_eq!(empty[0].short, "GPT");
-        assert!(empty[0].stale);
-        assert!(empty[0].windows.iter().all(|window| window.remaining.is_none()));
+        // 旧默认槽已停用：没有平台视图时不再伪造 GPT 占位块。
+        assert!(taskbar_data(&Views::default(), &settings, 200).is_empty());
+        let stale = taskbar_data(&views(vec![("opencode", View::default())]), &settings, 200);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].short, "Go");
+        assert!(stale[0].stale);
+        assert!(
+            stale[0]
+                .windows
+                .iter()
+                .all(|window| window.remaining.is_none())
+        );
     }
 
     /// 抑制要连续成立满 `SUPPRESS_DWELL` 才生效，中途失效即重新计时。
@@ -1994,5 +2047,79 @@ mod tests {
         assert!(!dwell_elapsed(&mut since, later));
         // 同一段持续状态下满 `SUPPRESS_DWELL` 才返回 true。
         assert!(dwell_elapsed(&mut since, later + SUPPRESS_DWELL));
+    }
+
+    fn managed_account(name: &str, remaining: Option<f64>) -> AccountData {
+        AccountData {
+            name: name.into(),
+            glyph: crate::taskbar::Glyph::Circle,
+            color: None,
+            windows: vec![],
+            remaining,
+            weekly: Some(60.0),
+            resets_at: Some(1_700_000_000),
+            weekly_resets_at: Some(1_700_600_000),
+            updated_at: Some(1_699_999_000),
+            status: "监控中".into(),
+        }
+    }
+
+    #[test]
+    fn tray_fallback_follows_first_managed_account_five_hour() {
+        let settings = crate::storage::Settings::default();
+        let account = managed_account("工作", Some(87.0));
+        assert_eq!(
+            icon_text(
+                &Views::default(),
+                std::slice::from_ref(&account),
+                &settings,
+                101
+            ),
+            "87"
+        );
+        assert!(!icon_stale(
+            &Views::default(),
+            std::slice::from_ref(&account),
+            101
+        ));
+        let tip = views_tooltip(&Views::default(), std::slice::from_ref(&account), 101);
+        assert!(tip.contains("工作"));
+        assert!(tip.contains("87%"));
+        // 未知额度仍然是未知：不显示 0%，图标带告警。
+        let unknown = managed_account("工作", None);
+        assert_eq!(
+            icon_text(
+                &Views::default(),
+                std::slice::from_ref(&unknown),
+                &settings,
+                101
+            ),
+            "--"
+        );
+        assert!(icon_stale(
+            &Views::default(),
+            std::slice::from_ref(&unknown),
+            101
+        ));
+    }
+
+    #[test]
+    fn tray_fallback_prefers_managed_account_over_platform_views() {
+        // OpenCode 平台槽存在时，兜底图标仍只反映托管账户 5h，tooltip 以账户行开头。
+        let settings = crate::storage::Settings::default();
+        let platform = views(vec![("opencode", View::default())]);
+        let account = managed_account("工作", Some(64.0));
+        let accounts = std::slice::from_ref(&account);
+        assert_eq!(icon_text(&platform, accounts, &settings, 101), "64");
+        assert!(!icon_stale(&platform, accounts, 101));
+        let tip = views_tooltip(&platform, accounts, 101);
+        assert!(
+            tip.lines()
+                .next()
+                .is_some_and(|line| line.starts_with("工作：5h 64%"))
+        );
+        assert!(tip.contains("OpenCode Go"));
+        // 没有托管账户时仍回退平台槽数值，保持仅 OpenCode 场景不变。
+        assert_eq!(icon_text(&platform, &[], &settings, 101), "··");
     }
 }

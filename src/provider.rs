@@ -236,22 +236,4 @@ mod tests {
         assert_eq!(legacy.five_hour.unwrap().remaining, 40.0);
         assert!(legacy.weekly.is_none());
     }
-
-    #[test]
-    fn legacy_cache_reads_into_model() {
-        // 与改造前 cache.json 完全一致的结构（指纹为测试假值）。
-        let legacy: crate::storage::Cache = serde_json::from_str(
-            r#"{"snapshot":{"five_hour":{"remaining":98.0,"resets_at":1795748415},
-                "weekly":{"remaining":78.0,"resets_at":1796214972},
-                "reset_count":2,
-                "reset_details":[{"expires_at":1797108916}],
-                "fetched_at":1795744772},
-               "account_key":"0123456789abcdef"}"#,
-        )
-        .unwrap();
-        assert!(legacy.valid(1795744772));
-        let model = QuotaSnapshot::from(legacy.snapshot);
-        assert_eq!(model.window(window_kind::FIVE_HOUR).unwrap().remaining, 98.0);
-        assert_eq!(model.reset_details.len(), 1);
-    }
 }

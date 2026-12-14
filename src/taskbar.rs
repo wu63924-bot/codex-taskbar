@@ -185,6 +185,8 @@ pub struct AccountData {
     /// 5 小时剩余；`None` 表示未知（不得用 0 或 100 代替）。
     pub remaining: Option<f64>,
     pub weekly: Option<f64>,
+    /// 本账户选择展示的额度窗口；空列表只展示图标与名称。
+    pub windows: Vec<String>,
     pub resets_at: Option<i64>,
     pub weekly_resets_at: Option<i64>,
     pub updated_at: Option<i64>,
@@ -220,7 +222,7 @@ fn shorten(name: &str, cap: usize) -> String {
     out
 }
 
-/// 单个账户块：图标、名称（简洁模式省略）与 5h 数值。
+/// 单个账户块：图标、名称（简洁模式省略）与所选额度窗口。
 fn account_block(account: &AccountData, cap: Option<usize>, settings: &TaskbarSettings) -> Vec<Cell> {
     let color = account.color.map(colorref);
     let mut cells = vec![Cell {
@@ -243,17 +245,24 @@ fn account_block(account: &AccountData, cap: Option<usize>, settings: &TaskbarSe
             });
         }
     }
-    let text = if settings.compact {
-        value_text(account.remaining)
-    } else {
-        format!("5h {}", value_text(account.remaining))
-    };
-    cells.push(Cell {
-        text,
-        band: Some(band(account.remaining)),
-        gap: if settings.compact { 5 } else { 4 },
-        color: None,
-    });
+    for (kind, label, remaining) in [
+        (crate::provider::window_kind::FIVE_HOUR, "5h", account.remaining),
+        (crate::provider::window_kind::WEEKLY, "周", account.weekly),
+    ] {
+        if !account.windows.iter().any(|selected| selected == kind) {
+            continue;
+        }
+        cells.push(Cell {
+            text: if settings.compact {
+                value_text(remaining)
+            } else {
+                format!("{label} {}", value_text(remaining))
+            },
+            band: Some(band(remaining)),
+            gap: if settings.compact { 5 } else { 4 },
+            color: None,
+        });
+    }
     cells
 }
 
@@ -2148,6 +2157,7 @@ mod tests {
             color: None,
             remaining,
             weekly: Some(80.0),
+            windows: vec![crate::provider::window_kind::FIVE_HOUR.into()],
             resets_at: Some(1_700_000_000),
             weekly_resets_at: Some(1_700_600_000),
             updated_at: Some(1_699_999_000),
@@ -2200,6 +2210,39 @@ mod tests {
         );
         assert_eq!(texts(&cells)[2], "5h --");
         assert_eq!(cells[2].band, Some(Band::Unknown));
+    }
+
+    #[test]
+    fn account_block_renders_each_selected_window() {
+        let mut data = account("工作", Some(97.0));
+        data.windows = vec![
+            crate::provider::window_kind::FIVE_HOUR.into(),
+            crate::provider::window_kind::WEEKLY.into(),
+        ];
+        let cells = fit_accounts(&[data], &TaskbarSettings::default(), 96, &Fixed(10), 1000);
+        assert_eq!(texts(&cells), ["○", "工作", "5h 97%", "周 80%"]);
+        assert_eq!(cells[3].band, Some(Band::Good));
+    }
+
+    #[test]
+    fn account_block_without_selection_shows_icon_and_name_only() {
+        let mut data = account("工作", Some(97.0));
+        data.windows = vec![];
+        let cells = fit_accounts(&[data], &TaskbarSettings::default(), 96, &Fixed(10), 1000);
+        assert_eq!(texts(&cells), ["○", "工作"]);
+        let mut compact = account("工作", Some(97.0));
+        compact.windows = vec![];
+        let cells = fit_accounts(
+            &[compact],
+            &TaskbarSettings {
+                compact: true,
+                ..Default::default()
+            },
+            96,
+            &Fixed(10),
+            1000,
+        );
+        assert_eq!(texts(&cells), ["○"]);
     }
 
     #[test]

@@ -446,3 +446,13 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 - 空白带在按窗口类判断之后增加一次像素级细化（`free_columns` / `refined_band`）：Windows 11 的任务栏按钮由 XAML 绘制，不落在任何子窗口矩形内，只按窗口类会漏掉它们。细化用 `PrintWindow` 渲染任务栏本身（不含浮层），取中段行、出现最多的颜色作背景，按列判断色差，找出最长连续空白列；背景不占多数、识别失败或空白段过窄时回退到原有空白带，结果按 1 秒节流缓存。
 - 分层窗口像素按 `0xAARRGGBB` 存放，`COLORREF`（`0x00BBGGRR`）的红蓝通道在 `premultiply` 中对调；这是绘制路径的既有约定，账户颜色、调色板颜色与自定义文字颜色共用同一实现。
 - 隔离测试用的三个 opt-in 环境变量默认不生效：`CODEX_TASKBAR_SKIP_STARTUP_REPAIR` 跳过启动项修复，`CODEX_TASKBAR_SKIP_BROWSER` 跳过打开浏览器，`CODEX_TASKBAR_FORCE_OVERLAY_FAILURE` 仅在 `Taskbar::attach` 中模拟浮层创建失败以验证真实托盘兜底路径。
+
+## 20. 多账户批次 E：旧默认槽停用与 5h/周窗口选择
+
+- **默认额度来源只有一个**：`worker` 不再构造旧 Codex 平台槽（`CodexProvider` 已删除），`Views.platforms` 只可能包含可选平台（当前为 OpenCode Go）。托管账户由 `managed::Monitor` 采集，仍是每轮最多一个验证/查询任务。第 2 节 P2 图中的 `ProviderState[codex]` 与第 15 节的 `cache.json`/`storage::Cache` 约定已被本节取代；旧 `cache.json` 文件不再读写，也不删除。
+- **调度顺序**：`worker::run` 每轮先按设置同步各槽激活状态，再执行一次 `Monitor::step()` 与 `Views` 发布，然后才进入平台槽 `fetch()` 与事件等待。这样可选平台的同步 HTTPS（最长 24 秒）不会把托管账户首查推迟；托管归属仍由本进程重新读取额度确认，没有跨进程账户指纹。
+- **入口收敛**：`Monitor::accounts()` 只返回带 `managed_home` 的账户，账户管理窗口与托盘「Codex 托管账户」子菜单因此不再出现旧默认槽；空 `Views` 时 `taskbar_data` 返回空列表（不伪造 `GPT` 占位），`taskbar::sync` 在平台块与账户块都为空时按 `reason=nodata` 隐藏浮层。
+- **窗口选择**：`Presentation.windows` 是唯一配置源。`Monitor::set_windows` 只接受 `five_hour`/`weekly`、去重、最多 2 项，走 `edit_display`（不改变绑定、代次与已核验快照）。语义：新托管账户默认 `["five_hour"]`；磁盘上的空列表按“旧配置未设置”运行态兼容为 5h；用户显式取消全部勾选持久化为 `["none"]` 标记，`managed::presentation_windows` 过滤掉标记后得到空集合，任务栏只绘制图标与名称。手改磁盘出现 `["none","weekly"]` 这类混合值时按剩余真实窗口处理，不整体当成“全不选”。`none` 只由该接口写入，UI 不会提交它。
+- **刷新**：`Control::refresh`（菜单「立即刷新」、浮层左键、托盘点击）在置位平台槽 deadline 的同时调用 `Monitor::refresh()`，把未处于退避的托管账户的 `due` 提前到当前轮；失败中的账户保留原退避，手动刷新不会绕过认证/限流等待。若只唤醒平台槽，托管额度最长要等满一个 60 秒周期。
+- **渲染与托盘**：`AccountData.windows` 决定账户块绘制哪些窗口，普通模式带 `5h`/`周` 标签，简洁模式只画数值，未知额度仍是 `--`；缩名与 `+N` 折叠规则不变。托盘兜底图标、tooltip 与额度提醒一律以**首个可见托管账户**为准（即使同时存在 OpenCode 平台槽），没有托管账户时才回退平台槽数值；兜底图标与提醒固定取 5h，不受 `windows` 勾选影响（与「主图标只反映 5h」一致）。只读展示，不参与采集。
+- **保留**：`accounts.json` 的 `legacy_codex` 记录、默认认证（`auth.json`/Keyring）与 `codex-accounts` 目录未改动，只是运行态不再调度、也不再展示。

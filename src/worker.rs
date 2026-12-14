@@ -1,5 +1,5 @@
 use crate::{
-    codex::{self, CodexProvider},
+    codex,
     diagnostics, http,
     managed::{Monitor, Signal},
     opencode::OpencodeProvider,
@@ -51,6 +51,11 @@ pub struct Control {
 impl Control {
     pub fn refresh(&self) {
         self.refresh.store(true, Ordering::Release);
+        // 托管账户是默认额度来源：手动刷新必须同时提前它的下一轮到点时间，
+        // 否则按钮只刷新平台槽，托管额度最多要等满一个 60 秒周期。
+        if let Some(managed) = &self.managed {
+            managed.refresh();
+        }
         self.event.set();
     }
     fn publish(&self, hwnd: usize, views: Views) {
@@ -110,12 +115,9 @@ impl Drop for Worker {
     }
 }
 
-/// 平台是否参与调度的判定来源，避免 worker 出现平台专属分支。
-#[derive(Clone, Copy)]
-enum Activation {
-    Always,
-    Setting(fn(&Settings) -> bool),
-}
+/// 平台是否参与调度的判定来源，避免 worker 出现平台专属分支：
+/// `None` 表示始终启用，`Some` 由设置决定。
+type Activation = Option<fn(&Settings) -> bool>;
 
 fn opencode_enabled(settings: &Settings) -> bool {
     settings.opencode_enabled
@@ -138,10 +140,7 @@ struct Slot {
 
 impl Slot {
     fn is_active(&self, settings: &Settings) -> bool {
-        match self.activation {
-            Activation::Always => true,
-            Activation::Setting(check) => check(settings),
-        }
+        self.activation.is_none_or(|check| check(settings))
     }
 }
 
@@ -226,20 +225,12 @@ fn new_slot(
 
 fn run(c: Arc<Control>, hwnd: usize) {
     let now = codex::now();
-    let mut slots: Vec<Slot> = vec![
-        new_slot(
-            "codex",
-            Box::new(CodexProvider::new()),
-            Activation::Always,
-            now,
-        ),
-        new_slot(
-            "opencode",
-            Box::new(OpencodeProvider::new()),
-            Activation::Setting(opencode_enabled),
-            now,
-        ),
-    ];
+    let mut slots: Vec<Slot> = vec![new_slot(
+        "opencode",
+        Box::new(OpencodeProvider::new()),
+        Some(opencode_enabled),
+        now,
+    )];
     let ctx = FetchCtx {
         wake: Some(c.event.raw()),
         stop: c.stop.clone(),
@@ -249,6 +240,20 @@ fn run(c: Arc<Control>, hwnd: usize) {
     storage::log(&diagnostics::proxy_summary());
     storage::log(&format!("proxy_source={}", http::proxy_source()));
     while !c.stop.load(Ordering::Acquire) {
+        let settings = c.settings.lock().unwrap().clone();
+        let now = Instant::now();
+        for slot in slots.iter_mut() {
+            apply_activation(slot, &settings, now);
+        }
+        // 托管账户是默认额度来源：先运行一轮再进入平台槽，避免可选平台的同步 HTTPS
+        // 查询把托管账户的首查与首帧发布推迟到网络超时之后。
+        if let Some(managed) = &c.managed {
+            managed.step();
+        }
+        c.publish(hwnd, views_of(&slots));
+        if c.stop.load(Ordering::Acquire) {
+            break;
+        }
         if c.refresh.swap(false, Ordering::AcqRel) {
             let now = Instant::now();
             for slot in slots.iter_mut() {
@@ -257,8 +262,6 @@ fn run(c: Arc<Control>, hwnd: usize) {
                 }
             }
         }
-        let settings = c.settings.lock().unwrap().clone();
-        let now = Instant::now();
         for slot in slots.iter_mut() {
             apply_activation(slot, &settings, now);
             if !should_fetch(slot, now) {
@@ -322,12 +325,6 @@ fn run(c: Arc<Control>, hwnd: usize) {
             }
         }
         c.publish(hwnd, views_of(&slots));
-        if c.stop.load(Ordering::Acquire) {
-            break;
-        }
-        if let Some(managed) = &c.managed {
-            managed.step();
-        }
         if c.stop.load(Ordering::Acquire) {
             break;
         }
@@ -415,7 +412,7 @@ mod tests {
                 calls,
                 result: Ok(()),
             }),
-            activation: Activation::Always,
+            activation: None,
             active: true,
             view: View::default(),
             account: None,
@@ -532,7 +529,7 @@ mod tests {
     fn activation_flag_follows_settings() {
         let start = Instant::now();
         let mut state = slot("mock", Rc::new(RefCell::new(0)), start);
-        state.activation = Activation::Setting(opencode_enabled);
+        state.activation = Some(opencode_enabled);
         let mut settings = Settings::default();
         assert!(!state.is_active(&settings));
         settings.opencode_enabled = true;
@@ -543,7 +540,7 @@ mod tests {
     fn enabling_a_platform_schedules_immediate_query() {
         let start = Instant::now();
         let mut state = slot("mock", Rc::new(RefCell::new(0)), start + Duration::from_secs(300));
-        state.activation = Activation::Setting(opencode_enabled);
+        state.activation = Some(opencode_enabled);
         state.active = false;
         state.failures = 3;
         let mut settings = Settings::default();

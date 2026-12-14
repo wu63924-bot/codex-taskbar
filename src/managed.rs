@@ -205,6 +205,7 @@ pub struct AccountView {
     pub icon: Icon,
     pub color: Option<u32>,
     pub visible: bool,
+    pub windows: Vec<String>,
     pub managed: bool,
     pub monitoring: bool,
     pub status: &'static str,
@@ -216,6 +217,24 @@ pub struct Menu {
     pub pending: bool,
     pub notice: Option<&'static str>,
     pub accounts: Vec<AccountView>,
+}
+
+/// 显式“不显示任何额度窗口”的持久化标记：空列表在旧配置里表示“未设置过”，
+/// 运行时按 5h 兼容；用户主动取消全部勾选必须与它区分开。
+const NO_WINDOW: &str = "none";
+
+/// 语义：磁盘空列表表示“旧配置未设置过”，运行态兼容为 5h；`none` 是用户显式全不选的标记。
+/// 两者必须区分，否则用户取消全部勾选后会被误判成 5h。
+fn presentation_windows(presentation: &Presentation) -> Vec<String> {
+    if presentation.windows.is_empty() {
+        return vec![crate::provider::window_kind::FIVE_HOUR.into()];
+    }
+    presentation
+        .windows
+        .iter()
+        .filter(|kind| kind.as_str() != NO_WINDOW)
+        .cloned()
+        .collect()
 }
 
 pub struct Monitor {
@@ -273,6 +292,7 @@ impl Monitor {
                         icon: a.presentation().icon,
                         color: a.presentation().color,
                         visible: a.presentation().visible,
+                        windows: presentation_windows(a.presentation()),
                         managed: true,
                         monitoring: a.monitoring(),
                         status,
@@ -376,6 +396,21 @@ impl Monitor {
         }
         self.wake.set();
     }
+    /// 手动刷新：把未处于退避的托管账户提前到本轮，语义同“恢复监控”的立即到点。
+    /// 失败中的账户保留原退避，避免刷新按钮绕过认证/限流等待。
+    pub fn refresh(&self) {
+        let mut s = self.state.lock().unwrap();
+        if s.closed {
+            return;
+        }
+        let now = Instant::now();
+        for schedule in s.schedules.values_mut() {
+            if schedule.failures == 0 {
+                schedule.due = now;
+            }
+        }
+        self.wake.set();
+    }
     pub fn change(&self, id: AccountId, action: Change) -> Result<(), &'static str> {
         let mut s = self.state.lock().unwrap();
         s.book = self.store.update(|b| {
@@ -414,19 +449,17 @@ impl Monitor {
         self.wake.set();
         Ok(())
     }
-    /// 全部账户（含默认登录），供管理界面展示；默认登录只读。
+    /// 仅托管账户供管理界面展示；旧默认槽记录留在磁盘但不作为管理入口。
     pub fn accounts(&self) -> Vec<AccountView> {
         let s = self.state.lock().unwrap();
         let now = codex::now();
         s.book
             .accounts()
             .iter()
+            .filter(|a| a.managed_home().is_some())
             .map(|a| {
-                let managed = a.managed_home().is_some();
                 let snapshot = s.runtime.snapshot(&s.book, a.id(), now).cloned();
-                let status = if !managed {
-                    "默认登录，由原有配置管理"
-                } else if !a.monitoring() {
+                let status = if !a.monitoring() {
                     "已暂停"
                 } else if let Some(error) = s.schedules.get(&a.id()).and_then(|r| r.error) {
                     error
@@ -441,7 +474,8 @@ impl Monitor {
                     icon: a.presentation().icon,
                     color: a.presentation().color,
                     visible: a.presentation().visible,
-                    managed,
+                    windows: presentation_windows(a.presentation()),
+                    managed: true,
                     monitoring: a.monitoring(),
                     status,
                     updated_at: snapshot.as_ref().map(|s| s.fetched_at as i64),
@@ -478,6 +512,27 @@ impl Monitor {
     }
     pub fn set_visible(&self, id: AccountId, visible: bool) -> Result<(), &'static str> {
         self.edit_display(id, |p| p.visible = visible)
+    }
+    pub fn set_windows(&self, id: AccountId, windows: Vec<String>) -> Result<(), &'static str> {
+        let mut unique = std::collections::BTreeSet::new();
+        if windows.len() > 2
+            || windows.iter().any(|kind| {
+                !matches!(
+                    kind.as_str(),
+                    crate::provider::window_kind::FIVE_HOUR
+                        | crate::provider::window_kind::WEEKLY
+                ) || !unique.insert(kind.as_str())
+            })
+        {
+            return Err("额度窗口选择无效");
+        }
+        // 全部取消勾选要留下显式标记，否则会与“旧配置未设置过”混成同一种空列表。
+        let stored = if windows.is_empty() {
+            vec![NO_WINDOW.to_string()]
+        } else {
+            windows
+        };
+        self.edit_display(id, |presentation| presentation.windows = stored)
     }
     pub fn move_account(&self, id: AccountId, delta: i32) -> Result<(), &'static str> {
         let mut s = self.state.lock().unwrap();

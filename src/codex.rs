@@ -1,6 +1,6 @@
 use crate::{
     diagnostics,
-    provider::{ErrorKind, FetchCtx, FetchOutput, Provider, ProviderError, QuotaSnapshot},
+    provider::{ErrorKind, FetchOutput, ProviderError, QuotaSnapshot},
     storage, usage,
 };
 use serde_json::{Value, json};
@@ -89,7 +89,6 @@ pub struct Server {
     lines: Receiver<String>,
     readers: Vec<thread::JoinHandle<()>>,
     next_id: u64,
-    pub notified: bool,
     pub current_account: Option<String>,
     pub retry_after: Option<u64>,
     stderr_kind: Arc<Mutex<Option<&'static str>>>,
@@ -263,7 +262,6 @@ impl Server {
             lines,
             readers: vec![stdout, stderr],
             next_id: 0,
-            notified: false,
             current_account: None,
             retry_after: None,
             stderr_kind,
@@ -308,7 +306,6 @@ impl Server {
                     continue;
                 };
                 if is_notification(&value) {
-                    self.notified = true;
                     continue;
                 }
                 if let Some(result) = response(&value, id) {
@@ -420,30 +417,6 @@ impl Server {
             account_key: Some(key),
         })
     }
-
-    pub fn drain_notifications(&mut self) -> Result<bool, ProviderError> {
-        let mut notified = std::mem::take(&mut self.notified);
-        loop {
-            match self.lines.try_recv() {
-                Ok(line) => {
-                    if serde_json::from_str::<Value>(&line).is_ok_and(|v| is_notification(&v)) {
-                        notified = true;
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(_) => return Err(service_exited()),
-            }
-        }
-        if self
-            .child
-            .try_wait()
-            .map_err(|_| ProviderError::from_message(ErrorKind::Internal, "无法检查额度服务"))?
-            .is_some()
-        {
-            return Err(service_exited());
-        }
-        Ok(notified)
-    }
 }
 
 fn is_notification(value: &Value) -> bool {
@@ -489,68 +462,6 @@ impl Drop for Server {
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
-    }
-}
-
-/// Codex 平台适配器：复用既有 RPC、CLI 发现与 Job Object 进程回收。
-pub struct CodexProvider {
-    server: Option<Server>,
-}
-
-impl CodexProvider {
-    pub fn new() -> Self {
-        Self { server: None }
-    }
-}
-
-impl Provider for CodexProvider {
-    fn id(&self) -> &'static str {
-        "codex"
-    }
-    fn fetch(&mut self, ctx: &FetchCtx) -> Result<FetchOutput, ProviderError> {
-        if self.server.is_none() {
-            self.server = Some(Server::start_with_wake(
-                ctx.wake,
-                Some(ctx.stop.clone()),
-            )?);
-        }
-        self.server.as_mut().unwrap().read()
-    }
-    fn on_wake(&mut self) -> Result<bool, ProviderError> {
-        match self.server.as_mut() {
-            Some(server) => server.drain_notifications(),
-            None => Ok(false),
-        }
-    }
-    fn on_success(&mut self) {
-        if let Some(server) = self.server.as_mut() {
-            server.notified = false;
-        }
-    }
-    fn on_failure(&mut self, _error: &ProviderError) -> Option<String> {
-        let current = self
-            .server
-            .as_ref()
-            .and_then(|server| server.current_account.clone());
-        // 与改造前一致：失败后丢弃子进程，下次查询惰性重建。
-        self.server = None;
-        current
-    }
-
-    fn load_cache(&mut self, now: u64) -> Option<(QuotaSnapshot, String)> {
-        let cache = storage::load::<crate::storage::Cache>("cache.json").filter(|c| c.valid(now))?;
-        Some((QuotaSnapshot::from(cache.snapshot), cache.account_key))
-    }
-
-    fn save_cache(&mut self, snapshot: &QuotaSnapshot, account_key: &str) -> bool {
-        storage::save(
-            "cache.json",
-            &crate::storage::Cache {
-                snapshot: usage::Snapshot::from(snapshot),
-                account_key: account_key.to_string(),
-            },
-        )
-        .is_ok()
     }
 }
 

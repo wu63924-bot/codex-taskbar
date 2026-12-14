@@ -29,6 +29,8 @@ P6 批次 C 已完成离线验证与正式应用实机验收（2026-12-14）：�
 
 P6 批次 D 已完成最终收口并冻结（2026-12-14）：托盘测试契约已按“浮层正常不注册常驻图标、浮层失败时托盘兜底”修正并通过；隔离实机已验证 12 账户 `+2` 折叠与恢复、简洁模式 6/12 账户布局及往返；Cargo、Clippy、Release、RPC、恢复、交互、浮层可见性、多账户隔离和连接契约均通过。候选与临时产物已删除，正式进程、启动项和浮层已恢复；未替换正式 EXE、未修改 `dist/`、未发布。
 
+2026-12-14 托管默认显示（批次 E）：已停用旧默认 Codex 平台槽——不再构造 `CodexProvider` 槽，`codex::Server` 的 `drain_notifications`/`notified`、旧 `cache.json` 的 `storage::Cache` 格式随之成为死代码并删除；磁盘上的 `legacy_codex` 记录、默认认证与凭据目录未改动，账户管理窗口与托盘不再显示旧槽。worker 每轮先执行托管 `step()` 再进入可选平台槽（OpenCode）与事件等待，避免可选平台同步 HTTPS 把托管首查推迟；托管归属仍须本进程重新核验。`Presentation.windows` 已接入账户管理窗口（“显示 5 小时”“显示本周”两个复选框）与任务栏账户块：新托管账户默认 5h，旧空配置运行态兼容 5h，显式全不选以 `none` 标记持久化并在任务栏只显示图标与名称；托盘兜底图标、tooltip 与额度提醒改为首个托管账户的 5h。当前状态见下方验证记录：仅完成代码、Clippy、单元测试与隔离 Release 构建，**未做实机验证**，未替换正式 EXE、未修改真实账户目录、未提交。
+
 ## 已完成并已验证
 
 以下均为实际执行并取得结果，非计划项。
@@ -160,6 +162,8 @@ cargo clippy --all-targets -- -D warnings
 结果（批次 D 最终收口，2026-12-14）：按当前设计完成托盘契约与两项实机验收。`tools\test-tray.ps1` 明确验证浮层正常时不注册常驻图标、强制浮层失败时托盘兜底，并保留注册、单实例、退出清理断言；`ExplorerRestart` 仍为 Not tested。隔离环境使用默认槽、5 个长名称账户和 6 个新增账户，共 12 个账户：正常模式受限宽度实际触发尾部 `+2`，通过账户管理界面隐藏 6 个账户后恢复完整显示且 `+N` 消失；简洁模式 6/12 账户均验证布局、图标、百分比、未知额度 `--`，切回正常模式后 `+2` 恢复。新鲜回归候选 `target\batch-d-final\release\codex-taskbar.exe`（SHA-256 `7A83D6C075E1CB592933D5AB4627FA4253ECAA8922F18CCFF0B56925C8540A88`，766,464 字节）：`cargo test --offline` 109/109、Clippy、Release 通过；托盘五项契约、RPC 13/13、恢复两项、交互三项、浮层五场景、多账户隔离与连接契约通过。多账户隔离首次同进程复跑因残留测试夹具环境变量误用假 CLI 而失败，未计入；清除变量后在独立进程中通过（敏感命中 0、残留 0）。正式 EXE 保持 SHA-256 `A53A91D27FFFEB0D8827047219516C3657408D08220AF5042054433682242661`，正式实例恢复为 PID `29404`；`dist\`、开机启动项和真实账户目录未修改，未发布。批次 D 已冻结并进入日常维护；DPI/屏宽/主题、睡眠唤醒、2 小时稳定性、Windows 10、真实登录/额度、OpenCode Go 正式支持及 Explorer 重启后的托盘恢复分支仍未验证。
 
 结果（批次 D 部署：正式 EXE 替换与实机验收，2026-12-14）：部署前核查确认生产源码最新修改 `12:45:11` 早于已验收候选构建 `12:48:45`，无验收后未验证改动；分支 `master`、HEAD `5cdc8b4`，工作区含批次 B/C/D 未提交改动。独立目录 `target\deploy-d` 重建：`cargo test --offline` 109/109、Clippy `-D warnings`、Release 全部通过，候选 766,464 字节、SHA-256 `802AB85B4DB3DFD8690D3E751A02A36DEB5BADA9F08D6A70C423CC7AE70B8F40`；托盘五项契约（`ExplorerRestart` Not tested）、RPC 13/13、恢复两项、交互三项（查询中退出 9 ms）、浮层五场景 `LongestBlankMs=0`、多账户隔离（敏感命中 0、残留 0）与连接契约均通过。旧正式版 608,256 字节（SHA-256 `A53A91D2…2661`）已备份至 `C:\Users\wy\CodexTaskbar-Backup\20261214-142524\`，仅停止正式 `codex-taskbar.exe`（PID 29404）后替换，替换后哈希与候选一致，替换时间 14:25。实机验收：单实例有效、浮层可见（29 色）、真实额度 5h 71% / Weekly 87% 正常刷新、`WM_CLOSE` 正常退出且无残留 `codex-taskbar.exe`、未新增遗留 `codex.exe` 子进程；开机启动项仍指向原正式路径，`dist\` 未改动，未提交未发布。因授权禁止修改真实 `accounts.json`/Keyring，且正式目录只有默认槽账户，多账户显示与管理（12 行列表、默认账户只读、`+1` 折叠、显隐 1256↔1216、上移/下移、重命名往返）改用同一已部署二进制 + 隔离数据目录实机完成。当前正式进程 PID 4804，批次 D 部署完成并冻结，进入日常维护；正式目录多账户、简洁模式复跑、`-RestartExplorer`、DPI/主题、睡眠唤醒、2 小时稳定性、Windows 10、真实登录与 OpenCode Go 仍未验证。
+结果（托管默认显示，2026-12-14，批次 E，基线 `0df81a1`）：`cargo clippy --all-targets --offline -- -D warnings` 通过（exit 0、无警告）；`cargo test --offline` 113 项通过、0 失败；`cargo build --release` 通过。代码变更：worker 移除旧 Codex 槽并把托管 `step()` 提到每轮平台槽之前；`Monitor::accounts()` 仅返回托管账户并新增 `set_windows` 与 `refresh`（`Control::refresh` 同步调用，手动刷新不再只刷新平台槽）；余额窗口经 `NO_WINDOW` 标记区分“显式全不选”与“旧配置空列表”，混合标记按剩余真实窗口处理；账户管理窗口新增“显示 5 小时”“显示本周”复选框（单独一行，窗口高度 410→450）；任务栏账户块按选择渲染 5h/周、零选择只画图标与名称；托盘兜底图标、tooltip、提醒统一以首个可见托管账户 5h 为准，无托管账户才回退平台槽；删除随之失效的 `CodexProvider`、`Server::drain_notifications`/`notified`、`storage::Cache` 及两条旧缓存兼容测试。测试断言按新契约同步：旧槽不再出现在管理列表、空视图不再伪造 GPT 占位、单平台 tooltip 标题为“<平台> 额度”、手动刷新只提前健康账户。审查与自审发现并修复两处缺陷：复选框与图标/颜色下拉框同排遮挡、手动刷新不刷新托管账户；独立只读复核由 architect 子 Agent 完成（reviewer 角色两次 401 不可用），结论“有条件通过”，3 项必须修复已全部处理。实机验收（隔离目录 + 真实目录，2026-12-14）：旧默认槽在两处管理界面都不再出现（隔离 12→11 行、真实 2 行均为托管账户）；旧空 `windows` 运行态显示 5h 且磁盘未被改写；勾选写入依次得到 `[none]`→`[weekly]`→`[five_hour|weekly]`，浮层绿色数值像素 2100→2328→2533；重启后保持 `1,1`；隔离目录浮层 234 ms 出现、470 ms 收敛；真实目录首帧 5161 ms（CLI 冷启动），两账户 5h 94%/84%、92%/78% 转“监控中”，单实例有效，`accounts.json` 前后 SHA-256 一致。正式 EXE 已替换为 `target\release\codex-taskbar.exe`（762,368 字节，SHA-256 `5C849FFEE869DD63907B109D396D8B3ACD4F25BD44BEF6632D0212310B53149E`），旧版备份见下节。未处理：托盘兜底图标/通知未实机触发、双选与 `+N` 折叠未逐像素核对、未做旧版首显对照计时、未测高 DPI 管理窗口排版。
+
 
 ## 正式版本对应关系（2026-12-14 固化）
 
@@ -169,3 +173,12 @@ cargo clippy --all-targets -- -D warnings
 - 旧版备份：`C:\Users\wy\CodexTaskbar-Backup\20261214-142524\codex-taskbar-20261208-A53A91D2.exe`，608,256 字节，SHA-256 `A53A91D27FFFEB0D8827047219516C3657408D08220AF5042054433682242661`
 - `dist\` 仍是 2026-10-12 的旧交付物，未随本次部署更新；需要分发时另行授权打包。
 - 提交为纯本地操作：未推送、未打标签、未修改生产代码、未重新构建、未替换 EXE。
+
+### 批次 E 部署（2026-12-14）
+
+- 生产代码与文档：本批次提交「批次 E：停用旧默认 Codex 槽，托管账户成为默认额度来源并支持 5h/周选择」，含 `src/` 10 个文件、`README.md`、`ARCHITECTURE.md`、`PROGRESS.md`、`VALIDATION.md`、`docs/superpowers/plans/2026-12-14-managed-codex-default.md`、`dist/` 5 个文件；实际提交哈希以 Git 历史为准（写死会在 amend 后失效）。
+- 正式 EXE：`target\release\codex-taskbar.exe`，762,368 字节，SHA-256 `5C849FFEE869DD63907B109D396D8B3ACD4F25BD44BEF6632D0212310B53149E`，替换时间 `2026-12-14 19:11`；替换前已停止旧实例（PID 12188）。
+- 旧版备份：`C:\Users\wy\CodexTaskbar-Backup\20261214-191041\codex-taskbar-802AB85B.exe`，766,464 字节，SHA-256 `802AB85B4DB3DFD8690D3E751A02A36DEB5BADA9F08D6A70C423CC7AE70B8F40`（回退方式：停止新实例后把该文件复制回 `target\release\codex-taskbar.exe`）。
+- `dist\` 已随本次部署更新：`codex-taskbar.exe`（762,368 字节、同一 SHA-256）、`README.md`、`VALIDATION.md`、`PERFORMANCE.md`、`THIRD_PARTY_NOTICES.md` 副本与 `SHA256SUMS.txt`。`PERFORMANCE.md` 的采样数据仍是旧版本，未随本批次重新采样。
+- 部署后实机：单实例有效（第二实例 8 秒内退出）、浮层 116×22、两账户 5h 94%/84% 与 92%/78% 均“监控中”、`accounts.json` 前后 SHA-256 一致、开机启动项未改动（`repair()` 指向同一路径）。
+- 本次提交为纯本地操作：未推送、未打标签。`.gitignore` 未包含 `Temp/`，本轮临时验证产物全部放在会话 scratch 目录，未写入工作区。

@@ -49,6 +49,8 @@ const ADD: i32 = 1012;
 const REFRESH: i32 = 1013;
 const CLOSE: i32 = 1014;
 const STATUS: i32 = 1015;
+const SHOW_FIVE: i32 = 1017;
+const SHOW_WEEKLY: i32 = 1018;
 const NOTICE: i32 = 1016;
 
 /// 当前打开的管理窗口；重复打开时只把已有窗口提到前台。
@@ -172,6 +174,8 @@ unsafe fn show(ui: &Ui, hwnd: HWND) {
         let Some(account) = ui.selected.and_then(|index| ui.accounts.get(index)) else {
             set_text(hwnd, NAME, "");
             set_text(hwnd, STATUS, "尚未连接任何托管账户");
+            SendMessageW(GetDlgItem(hwnd, SHOW_FIVE), BM_SETCHECK, 0, 0);
+            SendMessageW(GetDlgItem(hwnd, SHOW_WEEKLY), BM_SETCHECK, 0, 0);
             return;
         };
         set_text(hwnd, NAME, &account.name);
@@ -189,6 +193,18 @@ unsafe fn show(ui: &Ui, hwnd: HWND) {
             GetDlgItem(hwnd, VISIBLE),
             BM_SETCHECK,
             usize::from(account.visible),
+            0,
+        );
+        SendMessageW(
+            GetDlgItem(hwnd, SHOW_FIVE),
+            BM_SETCHECK,
+            usize::from(account.windows.iter().any(|kind| kind == window_kind::FIVE_HOUR)),
+            0,
+        );
+        SendMessageW(
+            GetDlgItem(hwnd, SHOW_WEEKLY),
+            BM_SETCHECK,
+            usize::from(account.windows.iter().any(|kind| kind == window_kind::WEEKLY)),
             0,
         );
         set_text(hwnd, STATUS, &status_text(account));
@@ -210,7 +226,7 @@ unsafe fn enable(ui: &Ui, hwnd: HWND, pending: bool) {
     unsafe {
         let account = ui.selected.and_then(|index| ui.accounts.get(index));
         let editable = account.is_some_and(|account| account.managed);
-        for id in [NAME, RENAME, ICON, COLOR, VISIBLE, UP, DOWN, TOGGLE, REMOVE] {
+        for id in [NAME, RENAME, ICON, COLOR, VISIBLE, SHOW_FIVE, SHOW_WEEKLY, UP, DOWN, TOGGLE, REMOVE] {
             let control = GetDlgItem(hwnd, id);
             if !control.is_null() {
                 EnableWindow(control, i32::from(editable));
@@ -323,6 +339,18 @@ unsafe fn command(ui: &mut Ui, hwnd: HWND, id: i32, code: u32) {
                 let Some(account_id) = account_id else { return };
                 let checked = SendMessageW(GetDlgItem(hwnd, VISIBLE), BM_GETCHECK, 0, 0) != 0;
                 report(hwnd, ui.monitor.set_visible(account_id, checked));
+                after(ui, hwnd, Some(account_id));
+            }
+            SHOW_FIVE | SHOW_WEEKLY => {
+                let Some(account_id) = account_id else { return };
+                let mut windows = Vec::new();
+                if SendMessageW(GetDlgItem(hwnd, SHOW_FIVE), BM_GETCHECK, 0, 0) != 0 {
+                    windows.push(window_kind::FIVE_HOUR.to_string());
+                }
+                if SendMessageW(GetDlgItem(hwnd, SHOW_WEEKLY), BM_GETCHECK, 0, 0) != 0 {
+                    windows.push(window_kind::WEEKLY.to_string());
+                }
+                report(hwnd, ui.monitor.set_windows(account_id, windows));
                 after(ui, hwnd, Some(account_id));
             }
             RENAME => {
@@ -494,15 +522,22 @@ unsafe fn build(hwnd: HWND, dpi: u32) {
             (366, 264, 142, 26),
             dpi,
         );
+        // 额度窗口选择单独占一行：与图标、颜色下拉框同排会互相遮挡。
         for (id, text, rect) in [
-            (UP, "上移", (12, 304, 80, 28)),
-            (DOWN, "下移", (100, 304, 80, 28)),
-            (TOGGLE, "暂停监控", (188, 304, 110, 28)),
-            (REMOVE, "移除", (306, 304, 80, 28)),
-            (REAUTH, "重新认证", (12, 340, 110, 28)),
-            (ADD, "添加账户", (130, 340, 110, 28)),
-            (REFRESH, "刷新", (248, 340, 80, 28)),
-            (CLOSE, "关闭", (336, 340, 80, 28)),
+            (SHOW_FIVE, "显示 5 小时", (12, 300, 150, 26)),
+            (SHOW_WEEKLY, "显示本周", (172, 300, 140, 26)),
+        ] {
+            control(hwnd, font, "BUTTON", text, BS_AUTOCHECKBOX as u32, id, rect, dpi);
+        }
+        for (id, text, rect) in [
+            (UP, "上移", (12, 340, 80, 28)),
+            (DOWN, "下移", (100, 340, 80, 28)),
+            (TOGGLE, "暂停监控", (188, 340, 110, 28)),
+            (REMOVE, "移除", (306, 340, 80, 28)),
+            (REAUTH, "重新认证", (12, 376, 110, 28)),
+            (ADD, "添加账户", (130, 376, 110, 28)),
+            (REFRESH, "刷新", (248, 376, 80, 28)),
+            (CLOSE, "关闭", (336, 376, 80, 28)),
         ] {
             control(
                 hwnd,
@@ -515,7 +550,7 @@ unsafe fn build(hwnd: HWND, dpi: u32) {
                 dpi,
             );
         }
-        control(hwnd, font, "STATIC", "", 0, NOTICE, (12, 376, 496, 24), dpi);
+        control(hwnd, font, "STATIC", "", 0, NOTICE, (12, 412, 496, 24), dpi);
     }
 }
 
@@ -610,7 +645,7 @@ pub fn open(owner: HWND, monitor: Arc<Monitor>) {
             left: 0,
             top: 0,
             right: scale(520, dpi),
-            bottom: scale(410, dpi),
+            bottom: scale(450, dpi),
         };
         AdjustWindowRectEx(&mut rect, style, 0, WS_EX_DLGMODALFRAME);
         SetWindowPos(
