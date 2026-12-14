@@ -1,9 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod accounts;
+mod account_ui;
 mod codex;
 mod diagnostics;
 mod http;
 mod icon;
+mod managed;
 mod opencode;
 mod provider;
 mod startup;
@@ -12,6 +15,9 @@ mod taskbar;
 mod tray;
 mod usage;
 mod worker;
+
+#[cfg(test)]
+mod accounts_tests;
 
 fn main() {
     if std::env::args().any(|a| a == "--probe") {
@@ -33,8 +39,16 @@ fn main() {
                 fatal(&e);
             }
         };
-        if let Err(e) = startup::repair() {
+        // 隔离测试构建可显式跳过启动项修复，避免候选构建改写真实开机启动项；默认行为不变。
+        if std::env::var_os("CODEX_TASKBAR_SKIP_STARTUP_REPAIR").is_none()
+            && let Err(e) = startup::repair()
+        {
             storage::log(&e);
+        }
+        if let Some(dir) = storage::directory()
+            && let Some(warning) = accounts::AccountStore::new(&dir).startup_warning()
+        {
+            storage::log(warning);
         }
         if let Err(error) = tray::run(std::env::args().any(|a| a == "--tray-smoke")) {
             fatal(&error);

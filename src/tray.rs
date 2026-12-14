@@ -1,8 +1,9 @@
 use crate::{
+    account_ui::glyph_of,
     codex,
     icon::{self, Icon},
     provider::{QuotaSnapshot, window_kind},
-    taskbar::{PlatformData, Taskbar, WindowData},
+    taskbar::{AccountData, PlatformData, Taskbar, WindowData},
     worker::{Views, Worker},
 };
 use std::{
@@ -41,6 +42,11 @@ const ABOUT: usize = 103;
 const EXIT: usize = 104;
 const DETAILS: usize = 106;
 const ENABLE_OPENCODE: usize = 105;
+const CONNECT_CODEX: usize = 107;
+const CANCEL_CONNECTION: usize = 108;
+/// 打开原生账户管理窗口。
+const ACCOUNTS: usize = 109;
+const ACCOUNT_ACTION_BASE: usize = 1000;
 /// 图标窗口选项的菜单标识：每平台预留 10 个位置，顺序同 `supported_windows`。
 const WINDOW_CODEX: usize = 120;
 const WINDOW_OPENCODE: usize = 130;
@@ -431,6 +437,44 @@ fn taskbar_data(views: &Views, settings: &crate::storage::Settings, now: u64) ->
     }
     data
 }
+
+/// 托管账户监控句柄；worker 尚未启动或存储不可用时为 `None`。
+fn monitor_of(state: &State) -> Option<Arc<crate::managed::Monitor>> {
+    state.worker.as_ref().and_then(|w| w.control.managed.clone())
+}
+
+/// 任务栏账户块数据：只取托管账户，顺序即配置顺序，隐藏账户不参与。
+fn taskbar_accounts(monitor: Option<&Arc<crate::managed::Monitor>>) -> Vec<AccountData> {
+    let Some(monitor) = monitor else {
+        return Vec::new();
+    };
+    monitor
+        .accounts()
+        .into_iter()
+        .filter(|account| account.managed && account.visible)
+        .map(|account| {
+            let five = account
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.window(window_kind::FIVE_HOUR));
+            let weekly = account
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.window(window_kind::WEEKLY));
+            AccountData {
+                name: account.name,
+                glyph: glyph_of(account.icon),
+                color: account.color,
+                remaining: five.map(|w| w.remaining),
+                weekly: weekly.map(|w| w.remaining),
+                resets_at: five.and_then(|w| w.resets_at),
+                weekly_resets_at: weekly.and_then(|w| w.resets_at),
+                updated_at: account.updated_at,
+                status: account.status.to_string(),
+            }
+        })
+        .collect()
+}
 /// 抑制是否已持续足够久：首次命中记录起点，条件失效时调用方负责清空。
 fn dwell_elapsed(since: &mut Option<Instant>, now: Instant) -> bool {
     let start = *since.get_or_insert(now);
@@ -480,8 +524,9 @@ fn taskbar_sync(hwnd: HWND, state: &mut State) {
         }
         let now = codex::now();
         let data = taskbar_data(&state.views, &state.settings, now);
+        let accounts = taskbar_accounts(monitor_of(state).as_ref());
         if let Some(taskbar) = &mut state.taskbar {
-            taskbar.sync(&data, &state.settings.taskbar, &mut state.taskbar_x);
+            taskbar.sync(&data, &accounts, &state.settings.taskbar, &mut state.taskbar_x);
         }
 }
 /// 任务栏设置变更：保存后重建或刷新浮层。
@@ -505,10 +550,11 @@ unsafe fn taskbar_details(hwnd: HWND, state: &State) {
     unsafe {
         let now = codex::now();
         let data = taskbar_data(&state.views, &state.settings, now);
-        let text = if data.is_empty() {
+        let accounts = taskbar_accounts(monitor_of(state).as_ref());
+        let text = if data.is_empty() && accounts.is_empty() {
             "暂无可显示的额度数据".to_string()
         } else {
-            crate::taskbar::details(&data)
+            crate::taskbar::details(&data, &accounts)
         };
         MessageBoxW(
             hwnd,
@@ -673,6 +719,109 @@ unsafe fn append(menu: HMENU, id: usize, text: &str, flags: u32) {
         AppendMenuW(menu, flags, id, wide(text).as_ptr());
     }
 }
+fn append_connection_menu(menu: HMENU, available: bool) {
+    unsafe {
+        let sub = CreatePopupMenu();
+        if sub.is_null() {
+            return;
+        }
+        if AppendMenuW(
+            sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            wide("OpenCode Go（暂未开放）").as_ptr(),
+        ) == 0
+            || AppendMenuW(
+                sub,
+                MF_STRING | if available { 0 } else { MF_GRAYED },
+                CONNECT_CODEX,
+                wide("Codex（浏览器登录）").as_ptr(),
+            ) == 0
+            || AppendMenuW(menu, MF_POPUP, sub as usize, wide("连接账户").as_ptr()) == 0
+        {
+            DestroyMenu(sub);
+        }
+    }
+}
+
+fn append_managed_menu(menu: HMENU, view: &crate::managed::Menu, available: bool) {
+    unsafe {
+        append_connection_menu(menu, available && !view.pending);
+        if let Some(notice) = view.notice {
+            append(menu, 0, notice, MF_STRING | MF_GRAYED);
+        }
+        if view.pending {
+            append(menu, CANCEL_CONNECTION, "取消账户连接", MF_STRING);
+        }
+        if !available || view.accounts.is_empty() {
+            return;
+        }
+        let root = CreatePopupMenu();
+        if root.is_null() {
+            return;
+        }
+        for (i, account) in view.accounts.iter().enumerate() {
+            let sub = CreatePopupMenu();
+            if sub.is_null() {
+                continue;
+            }
+            append(sub, 0, account.status, MF_STRING | MF_GRAYED);
+            for (label, kind) in [
+                ("5小时", window_kind::FIVE_HOUR),
+                ("本周", window_kind::WEEKLY),
+            ] {
+                let window = account.snapshot.as_ref().and_then(|s| s.window(kind));
+                append(
+                    sub,
+                    0,
+                    &format!(
+                        "{label}剩余：{}　重置：{}",
+                        percent(window.map(|w| w.remaining)),
+                        local_time(window.and_then(|w| w.resets_at), true)
+                    ),
+                    MF_STRING | MF_GRAYED,
+                );
+            }
+            let base = ACCOUNT_ACTION_BASE + i * 3;
+            append(
+                sub,
+                base,
+                "重新认证",
+                MF_STRING | if view.pending { MF_GRAYED } else { 0 },
+            );
+            append(
+                sub,
+                base + 1,
+                if account.monitoring {
+                    "暂停监控"
+                } else {
+                    "恢复监控"
+                },
+                MF_STRING,
+            );
+            append(sub, base + 2, "断开账户", MF_STRING);
+            if AppendMenuW(
+                root,
+                MF_POPUP,
+                sub as usize,
+                wide(&account.name.replace('&', "&&")).as_ptr(),
+            ) == 0
+            {
+                DestroyMenu(sub);
+            }
+        }
+        if AppendMenuW(
+            menu,
+            MF_POPUP,
+            root as usize,
+            wide("Codex 托管账户").as_ptr(),
+        ) == 0
+        {
+            DestroyMenu(root);
+        }
+    }
+}
+
 /// 一个平台的额度条目；是否展示重置机会由 `supports_reset` 决定。
 unsafe fn append_platform(menu: HMENU, id: &str, view: &View, now: u64) {
     unsafe {
@@ -764,6 +913,13 @@ unsafe fn save_settings(hwnd: HWND, state: &mut State, next: crate::storage::Set
 unsafe fn menu(hwnd: HWND, pointer: *mut State) {
     unsafe {
         let m = CreatePopupMenu();
+        let monitor = (&*pointer)
+            .worker
+            .as_ref()
+            .and_then(|w| w.control.managed.clone());
+        let managed = monitor
+            .as_ref()
+            .map_or_else(crate::managed::Menu::default, |m| m.menu());
         {
             let state = &*pointer;
             let now = codex::now();
@@ -781,6 +937,13 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
             append(m, 0, "", MF_SEPARATOR);
             append(m, REFRESH, "立即刷新", MF_STRING);
             append(m, DETAILS, "额度详情", MF_STRING);
+            append_managed_menu(m, &managed, monitor.is_some());
+            append(
+                m,
+                ACCOUNTS,
+                "账户管理…",
+                MF_STRING | if monitor.is_some() { 0 } else { MF_GRAYED },
+            );
             append(
                 m,
                 STARTUP,
@@ -970,6 +1133,49 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
         match selected {
             REFRESH => refresh_now(state, "menu"),
             DETAILS => taskbar_details(hwnd, state),
+            ACCOUNTS => {
+                if let Some(monitor) = monitor {
+                    crate::account_ui::open(hwnd, monitor);
+                }
+            }
+            CONNECT_CODEX | CANCEL_CONNECTION | ACCOUNT_ACTION_BASE.. => {
+                use crate::managed::Change;
+                if let Some(monitor) = monitor {
+                    let result = match selected {
+                        CONNECT_CODEX => monitor.connect(None),
+                        CANCEL_CONNECTION => {
+                            monitor.cancel();
+                            Ok(())
+                        }
+                        _ => {
+                            let offset = selected - ACCOUNT_ACTION_BASE;
+                            let Some(account) = managed.accounts.get(offset / 3) else {
+                                return;
+                            };
+                            match offset % 3 {
+                                0 => monitor.connect(Some(account.id)),
+                                1 => monitor.change(
+                                    account.id,
+                                    if account.monitoring {
+                                        Change::Pause
+                                    } else {
+                                        Change::Resume
+                                    },
+                                ),
+                                _ => monitor.change(account.id, Change::Disconnect),
+                            }
+                        }
+                    };
+                    if let Err(error) = result {
+                        MessageBoxW(
+                            hwnd,
+                            wide(error).as_ptr(),
+                            wide("Codex Taskbar").as_ptr(),
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                }
+            }
             STARTUP => {
                 if let Err(e) = crate::startup::set(!crate::startup::enabled()) {
                     MessageBoxW(
@@ -1205,10 +1411,11 @@ unsafe extern "system" fn procedure(
                 let now = codex::now();
                 if wparam == 1 {
                     let data = taskbar_data(&state.views, &state.settings, now);
-                    let text = if data.is_empty() {
+                    let accounts = taskbar_accounts(monitor_of(state).as_ref());
+                    let text = if data.is_empty() && accounts.is_empty() {
                         String::new()
                     } else {
-                        crate::taskbar::details(&data)
+                        crate::taskbar::details(&data, &accounts)
                     };
                     if let Some(taskbar) = state.taskbar.as_mut() {
                         taskbar.show_tip(&text, &state.settings.taskbar);
@@ -1449,6 +1656,53 @@ mod tests {
         assert!(views_tooltip(&views(vec![("codex", v.clone())]), 101).contains("缓存"));
         assert_eq!(v.text_for(window_kind::FIVE_HOUR, 1901), "--");
         assert!(views_tooltip(&views(vec![("codex", v)]), 1901).contains("过期"));
+    }
+
+    #[test]
+    fn connection_menu_shows_open_code_as_unavailable() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetMenuItemCount, GetMenuState, GetMenuStringW, GetSubMenu, MF_BYPOSITION,
+        };
+        unsafe {
+            let menu = CreatePopupMenu();
+            assert!(!menu.is_null());
+            append_connection_menu(menu, true);
+            let submenu = GetSubMenu(menu, 0);
+            let mut label = [0u16; 64];
+            let len = GetMenuStringW(submenu, 0, label.as_mut_ptr(), 64, MF_BYPOSITION);
+            let flags = GetMenuState(submenu, 0, MF_BYPOSITION);
+            let count = GetMenuItemCount(submenu);
+            DestroyMenu(menu);
+            assert_eq!(count, 2);
+            assert!(len > 0);
+            assert_eq!(
+                String::from_utf16_lossy(&label[..len as usize]),
+                "OpenCode Go（暂未开放）"
+            );
+            assert_ne!(flags, u32::MAX);
+            assert_ne!(flags & MF_GRAYED, 0);
+        }
+    }
+
+    #[test]
+    fn connection_menu_offers_codex_alongside_disabled_provider() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetMenuItemID, GetMenuState, GetSubMenu, MF_BYPOSITION,
+        };
+        for available in [true, false] {
+            unsafe {
+                let menu = CreatePopupMenu();
+                assert!(!menu.is_null());
+                append_connection_menu(menu, available);
+                let submenu = GetSubMenu(menu, 0);
+                let id = GetMenuItemID(submenu, 1);
+                let flags = GetMenuState(submenu, 1, MF_BYPOSITION);
+                DestroyMenu(menu);
+                assert_eq!(id as usize, CONNECT_CODEX);
+                assert_ne!(flags, u32::MAX);
+                assert_eq!(flags & MF_GRAYED == 0, available);
+            }
+        }
     }
 
     #[test]

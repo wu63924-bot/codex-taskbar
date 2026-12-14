@@ -1,7 +1,7 @@
 use crate::{
     codex::{self, CodexProvider},
-    diagnostics,
-    http,
+    diagnostics, http,
+    managed::{Monitor, Signal},
     opencode::OpencodeProvider,
     provider::{ErrorKind, FetchCtx, Provider, ProviderError},
     storage::{self, Settings},
@@ -16,9 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE},
-    System::Threading::{CreateEventW, SetEvent, WaitForSingleObject},
-    UI::WindowsAndMessaging::PostMessageW,
+    System::Threading::WaitForSingleObject, UI::WindowsAndMessaging::PostMessageW,
 };
 
 /// 一个平台在界面上的投影；`id` 用于主平台选择与菜单分组，文案由 tray 决定。
@@ -43,7 +41,8 @@ impl Views {
 }
 
 pub struct Control {
-    event: usize,
+    event: Arc<Signal>,
+    pub managed: Option<Arc<Monitor>>,
     stop: Arc<AtomicBool>,
     refresh: AtomicBool,
     settings: Arc<Mutex<Settings>>,
@@ -52,9 +51,7 @@ pub struct Control {
 impl Control {
     pub fn refresh(&self) {
         self.refresh.store(true, Ordering::Release);
-        unsafe {
-            SetEvent(self.event as HANDLE);
-        }
+        self.event.set();
     }
     fn publish(&self, hwnd: usize, views: Views) {
         *self.views.lock().unwrap() = views;
@@ -64,15 +61,6 @@ impl Control {
     }
 }
 
-impl Drop for Control {
-    fn drop(&mut self) {
-        // 事件句柄随最后一个 Arc<Control> 释放而关闭：detach 的 worker 线程仍持有 Arc，
-        // 因此不会出现线程使用已关闭句柄的情况，也不会在 detach 路径泄漏句柄。
-        unsafe {
-            CloseHandle(self.event as HANDLE);
-        }
-    }
-}
 pub struct Worker {
     pub control: Arc<Control>,
     thread: Option<thread::JoinHandle<()>>,
@@ -80,12 +68,11 @@ pub struct Worker {
 }
 impl Worker {
     pub fn start(hwnd: usize, settings: Arc<Mutex<Settings>>) -> Result<Self, String> {
-        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
-        if event.is_null() {
-            return Err("后台事件创建失败".into());
-        }
+        let event = Arc::new(Signal::new().map_err(str::to_owned)?);
+        let managed = storage::directory().and_then(|dir| Monitor::new(&dir, event.clone()));
         let control = Arc::new(Control {
-            event: event as usize,
+            event,
+            managed,
             stop: Arc::new(AtomicBool::new(false)),
             refresh: AtomicBool::new(false),
             settings,
@@ -107,9 +94,10 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.control.stop.store(true, Ordering::Release);
-        unsafe {
-            SetEvent(self.control.event as HANDLE);
+        if let Some(managed) = &self.control.managed {
+            managed.shutdown();
         }
+        self.control.event.set();
         // 有限等待：Provider 可能正处于同步 HTTPS 调用中，不能让退出被网络超时拖延。
         if self.done.recv_timeout(Duration::from_millis(200)).is_err() {
             // 线程仍在运行：detach。事件句柄由 Control 的最后一个 Arc 关闭，此处不得提前关闭。
@@ -253,7 +241,7 @@ fn run(c: Arc<Control>, hwnd: usize) {
         ),
     ];
     let ctx = FetchCtx {
-        wake: Some(c.event),
+        wake: Some(c.event.raw()),
         stop: c.stop.clone(),
     };
     let smoke = std::env::args().any(|a| a == "--monitor-smoke");
@@ -337,13 +325,22 @@ fn run(c: Arc<Control>, hwnd: usize) {
         if c.stop.load(Ordering::Acquire) {
             break;
         }
+        if let Some(managed) = &c.managed {
+            managed.step();
+        }
+        if c.stop.load(Ordering::Acquire) {
+            break;
+        }
         let millis = next_deadline(&slots)
+            .into_iter()
+            .chain(c.managed.as_ref().and_then(|m| m.deadline()))
+            .min()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .unwrap_or(Duration::from_secs(60))
             .as_millis()
             .min(u32::MAX as u128 - 1) as u32;
         unsafe {
-            WaitForSingleObject(c.event as HANDLE, millis);
+            WaitForSingleObject(c.event.raw() as _, millis);
         }
         for slot in slots.iter_mut() {
             if !slot.active {

@@ -7,10 +7,11 @@
 //! - 事件驱动为主，宿主每 5 秒做一次几何与遮挡校验，不做高频轮询。
 use crate::storage::TaskbarSettings;
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     mem::zeroed,
     ptr::{null, null_mut},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -29,6 +30,12 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
+
+// `PrintWindow` 不在已启用的 windows-sys 特性里；按项目既有做法直接声明，避免为此新增特性。
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
+}
 
 /// 浮层向宿主窗口投递的消息；`wparam` 为 [`action`] 解析出的动作。
 pub const ACTION: u32 = WM_APP + 3;
@@ -54,6 +61,8 @@ const PAD_X: i32 = 5;
 const PAD_Y: i32 = 1;
 /// 低于该物理宽度视为空间不足，直接回退托盘。
 const MIN_WIDTH: i32 = 48;
+/// 空白带细化时允许的最大色差：抗锯齿边缘仍算背景，明显内容才算占用。
+const TOLERANCE: u32 = 12;
 
 /// 宿主可执行的动作。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -119,6 +128,8 @@ struct Cell {
     band: Option<Band>,
     /// 与前一单元的间距（逻辑像素）。
     gap: i32,
+    /// 显式前景色（`COLORREF`）；`None` 表示按 `band` 取调色板颜色。
+    color: Option<COLORREF>,
 }
 
 fn value_text(remaining: Option<f64>) -> String {
@@ -126,6 +137,205 @@ fn value_text(remaining: Option<f64>) -> String {
         Some(value) => format!("{:.0}%", value.floor()),
         None => "--".into(),
     }
+}
+
+/// 账户块图标字形；全部取自 Microsoft YaHei UI 覆盖的 GB2312 符号，避免缺字方框。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Glyph {
+    Platform,
+    Circle,
+    Square,
+    Diamond,
+}
+
+impl Glyph {
+    pub const ALL: [Glyph; 4] = [
+        Glyph::Platform,
+        Glyph::Circle,
+        Glyph::Square,
+        Glyph::Diamond,
+    ];
+    /// 实际绘制的字形。
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Platform => "●",
+            Self::Circle => "○",
+            Self::Square => "■",
+            Self::Diamond => "◆",
+        }
+    }
+    /// 管理界面里的选项名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Platform => "平台",
+            Self::Circle => "圆形",
+            Self::Square => "方形",
+            Self::Diamond => "菱形",
+        }
+    }
+}
+
+/// 一个托管账户的展示数据；顺序、显隐与文案全部由宿主给出，本模块不做平台判断。
+#[derive(Clone)]
+pub struct AccountData {
+    pub name: String,
+    pub glyph: Glyph,
+    /// `0xRRGGBB`；`None` 表示跟随调色板标签色。
+    pub color: Option<u32>,
+    /// 5 小时剩余；`None` 表示未知（不得用 0 或 100 代替）。
+    pub remaining: Option<f64>,
+    pub weekly: Option<f64>,
+    pub resets_at: Option<i64>,
+    pub weekly_resets_at: Option<i64>,
+    pub updated_at: Option<i64>,
+    pub status: String,
+}
+
+/// 文本宽度来源：真实绘制走 GDI，测试用固定宽度，便于精确控制可用预算。
+pub trait Measure {
+    fn width(&self, text: &str) -> i32;
+}
+
+fn layout_width(measure: &impl Measure, cells: &[Cell], dpi: u32) -> i32 {
+    // 度量失败时宽度是哨兵值，求和必须饱和：回绕成负数会被误判成"放得下"。
+    cells.iter().fold(0, |total, cell| {
+        total
+            .saturating_add(measure.width(&cell.text))
+            .saturating_add(scale(cell.gap, dpi))
+    })
+}
+
+/// `0xRRGGBB` 转 `COLORREF`（`0x00BBGGRR`）。
+fn colorref(rgb: u32) -> COLORREF {
+    let (r, g, b) = ((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
+    (b << 16) | (g << 8) | r
+}
+
+/// 名称超长时截断并补省略号；`cap` 为保留的字符数。
+fn shorten(name: &str, cap: usize) -> String {
+    let mut out: String = name.chars().take(cap).collect();
+    if name.chars().count() > cap {
+        out.push('…');
+    }
+    out
+}
+
+/// 单个账户块：图标、名称（简洁模式省略）与 5h 数值。
+fn account_block(account: &AccountData, cap: Option<usize>, settings: &TaskbarSettings) -> Vec<Cell> {
+    let color = account.color.map(colorref);
+    let mut cells = vec![Cell {
+        text: account.glyph.text().into(),
+        band: None,
+        gap: 0,
+        color,
+    }];
+    if !settings.compact {
+        let name = match cap {
+            Some(cap) => shorten(&account.name, cap),
+            None => account.name.clone(),
+        };
+        if !name.is_empty() {
+            cells.push(Cell {
+                text: name,
+                band: None,
+                gap: 4,
+                color,
+            });
+        }
+    }
+    let text = if settings.compact {
+        value_text(account.remaining)
+    } else {
+        format!("5h {}", value_text(account.remaining))
+    };
+    cells.push(Cell {
+        text,
+        band: Some(band(account.remaining)),
+        gap: if settings.compact { 5 } else { 4 },
+        color: None,
+    });
+    cells
+}
+
+/// 在预算内排布账户块：先缩短名称，仍放不下再从尾部把完整账户块折叠成 `+N`。
+///
+/// 连一个账户块都装不下时返回空序列，调用方只保留原有平台块，不遮挡系统按钮。
+fn fit_accounts(
+    accounts: &[AccountData],
+    settings: &TaskbarSettings,
+    dpi: u32,
+    measure: &impl Measure,
+    budget: i32,
+) -> Vec<Cell> {
+    if accounts.is_empty() || budget <= 0 {
+        return Vec::new();
+    }
+    let separator = Cell {
+        text: "│".into(),
+        band: None,
+        gap: i32::from(settings.gap_px.max(6)),
+        color: None,
+    };
+    let join = |blocks: &[Vec<Cell>]| -> Vec<Cell> {
+        let mut out = Vec::new();
+        for (index, block) in blocks.iter().enumerate() {
+            if index > 0 {
+                out.push(separator.clone());
+            }
+            out.extend(block.iter().cloned());
+        }
+        out
+    };
+    let total = |blocks: &[Vec<Cell>]| layout_width(measure, &join(blocks), dpi);
+
+    let full: Vec<Vec<Cell>> = accounts
+        .iter()
+        .map(|account| account_block(account, None, settings))
+        .collect();
+    if total(&full) <= budget {
+        return join(&full);
+    }
+    // 第一步：统一缩短名称，优先保留每一个账户。
+    let longest = accounts
+        .iter()
+        .map(|account| account.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    for cap in (1..longest).rev() {
+        let blocks: Vec<Vec<Cell>> = accounts
+            .iter()
+            .map(|account| account_block(account, Some(cap), settings))
+            .collect();
+        if total(&blocks) <= budget {
+            return join(&blocks);
+        }
+    }
+    // 第二步：名称已缩到最短仍放不下，从尾部折叠完整账户块。
+    for keep in (1..accounts.len()).rev() {
+        let mut blocks: Vec<Vec<Cell>> = accounts[..keep]
+            .iter()
+            .map(|account| account_block(account, Some(1), settings))
+            .collect();
+        blocks.push(vec![Cell {
+            text: format!("+{}", accounts.len() - keep),
+            band: None,
+            gap: 0,
+            color: None,
+        }]);
+        if total(&blocks) <= budget {
+            return join(&blocks);
+        }
+    }
+    let folded = vec![Cell {
+        text: format!("+{}", accounts.len()),
+        band: None,
+        gap: 0,
+        color: None,
+    }];
+    if layout_width(measure, &folded, dpi) <= budget {
+        return folded;
+    }
+    Vec::new()
 }
 
 /// 组装平台、窗口与分隔符序列；`stale` 平台的数值一律降级为未知。
@@ -137,6 +347,7 @@ fn cells(data: &[PlatformData], settings: &TaskbarSettings) -> Vec<Cell> {
                 text: "│".into(),
                 band: None,
                 gap: i32::from(settings.gap_px.max(6)),
+                color: None,
             });
         }
         if !platform.short.is_empty() {
@@ -144,6 +355,7 @@ fn cells(data: &[PlatformData], settings: &TaskbarSettings) -> Vec<Cell> {
                 text: platform.short.clone(),
                 band: None,
                 gap: 0,
+                color: None,
             });
         }
         for (position, window) in platform.windows.iter().enumerate() {
@@ -152,6 +364,7 @@ fn cells(data: &[PlatformData], settings: &TaskbarSettings) -> Vec<Cell> {
                     text: "·".into(),
                     band: None,
                     gap: if settings.compact { 4 } else { 6 },
+                    color: None,
                 });
             }
             let remaining = if platform.stale { None } else { window.remaining };
@@ -164,13 +377,32 @@ fn cells(data: &[PlatformData], settings: &TaskbarSettings) -> Vec<Cell> {
                 text,
                 band: Some(band(remaining)),
                 gap: if settings.compact { 5 } else { 4 },
+                color: None,
             });
         }
     }
     cells
 }
-/// 详情文本：各周期剩余与恢复时间，以及最后更新时间。
-pub fn details(data: &[PlatformData]) -> String {
+
+/// 一个周期的详情行：剩余、恢复时刻与低额度提示；未知时明确写"原因未知"。
+fn window_line(label: &str, remaining: Option<f64>, resets_at: Option<i64>) -> String {
+    let mut line = format!("{label} 剩余 {}", value_text(remaining));
+    match remaining {
+        Some(value) => {
+            if let Some(at) = resets_at {
+                line.push_str(&format!(" · 恢复 {}", crate::tray::local_time(Some(at), true)));
+            }
+            if value < 20.0 {
+                line.push_str(" · 额度偏低");
+            }
+        }
+        None => line.push_str(" · 原因未知"),
+    }
+    line
+}
+
+/// 详情文本：各周期剩余与恢复时间，以及最后更新时间；账户段补充状态与 Weekly。
+pub fn details(data: &[PlatformData], accounts: &[AccountData]) -> String {
     let mut lines = Vec::new();
     for (index, platform) in data.iter().enumerate() {
         if index > 0 {
@@ -188,19 +420,20 @@ pub fn details(data: &[PlatformData]) -> String {
         ));
         for window in &platform.windows {
             let remaining = if platform.stale { None } else { window.remaining };
-            let mut line = format!("{} 剩余 {}", window.label, value_text(remaining));
-            if let Some(value) = remaining {
-                if let Some(at) = window.resets_at {
-                    line.push_str(&format!(" · 恢复 {}", crate::tray::local_time(Some(at), true)));
-                }
-                if value < 20.0 {
-                    line.push_str(" · 额度偏低");
-                }
-            } else {
-                line.push_str(" · 原因未知");
-            }
-            lines.push(line);
+            lines.push(window_line(&window.label, remaining, window.resets_at));
         }
+    }
+    for account in accounts {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        let updated = match account.updated_at {
+            Some(at) => format!("最后更新 {}", crate::tray::local_time(Some(at), false)),
+            None => "尚未成功获取".into(),
+        };
+        lines.push(format!("{} · {} · {}", account.name, account.status, updated));
+        lines.push(window_line("5h", account.remaining, account.resets_at));
+        lines.push(window_line("周", account.weekly, account.weekly_resets_at));
     }
     lines.join("\n")
 }
@@ -229,6 +462,151 @@ unsafe fn class_of(hwnd: HWND) -> String {
         let mut buffer = [0u16; 128];
         let len = GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
         String::from_utf16_lossy(&buffer[..len.max(0) as usize])
+    }
+}
+
+/// 上一次空白带细化的结果与时间：前台切换事件可能密集触发，按秒节流避免反复渲染任务栏。
+/// 空白带细化缓存：采样时刻、细化后的空白带、按窗口类得到的原始空白带。
+type BandCache = Option<(Instant, (i32, i32), (i32, i32))>;
+static FREE_BAND: Mutex<BandCache> = Mutex::new(None);
+
+/// 采样行内出现最多的颜色及其出现次数；背景色据此判定。
+fn dominant_color(
+    pixels: &[u32],
+    width: usize,
+    first_row: usize,
+    last_row: usize,
+) -> Option<(u32, u32)> {
+    let mut counts: HashMap<u32, u32> = HashMap::new();
+    for row in first_row..last_row {
+        for column in 0..width {
+            *counts.entry(pixels[row * width + column]).or_insert(0) += 1;
+        }
+    }
+    counts.into_iter().max_by_key(|(_, count)| *count)
+}
+
+/// 像素与背景色的最大通道差。
+fn deviation(pixel: u32, background: u32) -> u32 {
+    let channel = |shift: u32| ((pixel >> shift) & 0xff).abs_diff((background >> shift) & 0xff);
+    channel(0).max(channel(8)).max(channel(16))
+}
+
+/// 在 `[start, end)` 内找出最长的连续空白列；`end` 处的哨兵列强制结束最后一段。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "像素扫描的形状参数缺一不可，拆成结构体只会让调用处更难读"
+)]
+fn longest_free_run(
+    pixels: &[u32],
+    width: usize,
+    first_row: usize,
+    last_row: usize,
+    start: usize,
+    end: usize,
+    background: u32,
+    tolerance: u32,
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    let mut run: Option<usize> = None;
+    for column in start..=end {
+        let free = column < end
+            && (first_row..last_row)
+                .all(|row| deviation(pixels[row * width + column], background) <= tolerance);
+        match (free, run) {
+            (true, None) => run = Some(column),
+            (false, Some(begin)) => {
+                if best.is_none_or(|(b0, b1)| column - begin > b1 - b0) {
+                    best = Some((begin, column));
+                }
+                run = None;
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+/// 任务栏按钮可能由 XAML 绘制、不落在任何子窗口矩形里（Windows 11），只按窗口类判断会漏掉它们，
+/// 账户块变宽后就会压到系统按钮。这里用 `PrintWindow` 渲染任务栏本身（不含浮层），按列判断
+/// 是否偏离背景色：有按钮或文字的列必然出现明显色差，纯背景列与背景色一致。
+/// 返回空白带内最长的一段连续空白列；背景不占多数（半透明任务栏等）时不做判断。
+unsafe fn free_columns(taskbar: HWND, rect: &RECT, left: i32, right: i32) -> Option<(i32, i32)> {
+    unsafe {
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0
+            || height <= 0
+            || left < rect.left
+            || right > rect.right
+            || right - left < MIN_WIDTH
+        {
+            return None;
+        }
+        // 只看任务栏中段：上下边缘常有描边或高光，会让每一列都"有内容"。
+        let first_row = (height / 4) as usize;
+        let last_row = ((height * 3) / 4).max(first_row as i32 + 1) as usize;
+        if last_row > height as usize {
+            return None;
+        }
+        let hdc = CreateCompatibleDC(null_mut());
+        if hdc.is_null() {
+            return None;
+        }
+        let hdc = MemDc(hdc);
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits: *mut std::ffi::c_void = null_mut();
+        let bitmap = CreateDIBSection(hdc.0, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            return None;
+        }
+        let dib = Dib {
+            handle: bitmap,
+            previous: SelectObject(hdc.0, bitmap),
+            hdc: hdc.0,
+        };
+        // PW_RENDERFULLCONTENT：包含 XAML/合成内容，且不会把浮层一起画进来。
+        if PrintWindow(taskbar, hdc.0, 2) == 0 {
+            return None;
+        }
+        let pixels = std::slice::from_raw_parts(bits as *const u32, (width * height) as usize);
+        let width = width as usize;
+        let (background, hits) = dominant_color(pixels, width, first_row, last_row)?;
+        // 背景不占多数说明任务栏是半透明或带渐变，像素判断不可靠，保持原有空白带。
+        if hits * 2 < ((last_row - first_row) * width) as u32 {
+            return None;
+        }
+        let start = (left - rect.left).max(0) as usize;
+        let end = (right - rect.left).min(width as i32) as usize;
+        let best = longest_free_run(
+            pixels, width, first_row, last_row, start, end, background, TOLERANCE,
+        );
+        drop(dib);
+        best.map(|(b0, b1)| (rect.left + b0 as i32, rect.left + b1 as i32))
+            .filter(|(a, b)| b - a >= MIN_WIDTH)
+    }
+}
+
+/// 按窗口类得到的空白带再按像素细化；识别不出空白段时保持原有行为。
+unsafe fn refined_band(taskbar: HWND, rect: &RECT, left: i32, right: i32) -> (i32, i32) {
+    unsafe {
+        let cached = FREE_BAND.lock().ok().and_then(|guard| *guard);
+        if let Some((at, band, legacy)) = cached
+            && legacy == (left, right)
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return band;
+        }
+        let band = free_columns(taskbar, rect, left, right).unwrap_or((left, right));
+        if let Ok(mut guard) = FREE_BAND.lock() {
+            *guard = Some((Instant::now(), band, (left, right)));
+        }
+        band
     }
 }
 
@@ -290,9 +668,13 @@ unsafe fn geometry() -> Option<Geometry> {
         if right - left < MIN_WIDTH {
             return None;
         }
+        let band = refined_band(taskbar, &rect, left, right);
+        if band.1 - band.0 < MIN_WIDTH {
+            return None;
+        }
         Some(Geometry {
             taskbar: rect,
-            band: (left, right),
+            band,
             dpi,
         })
     }
@@ -515,6 +897,74 @@ impl Drop for Font {
     }
 }
 
+/// 与绘制完全一致的字体：测量与绘制共用同一套参数，避免估算宽度与实际宽度不一致。
+unsafe fn make_font(settings: &TaskbarSettings, weight: i32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -font_px(settings),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            ANTIALIASED_QUALITY as u32,
+            0,
+            wide("Microsoft YaHei UI").as_ptr(),
+        )
+    }
+}
+
+/// 用与绘制相同的字体测量文本宽度。字段顺序保证字体先于 DC 释放。
+struct GdiMeasure {
+    _font: Font,
+    hdc: MemDc,
+}
+impl GdiMeasure {
+    fn new(settings: &TaskbarSettings) -> Option<Self> {
+        unsafe {
+            let hdc = CreateCompatibleDC(null_mut());
+            if hdc.is_null() {
+                return None;
+            }
+            let hdc = MemDc(hdc);
+            let font = make_font(settings, 600);
+            if font.is_null() {
+                return None;
+            }
+            let font = Font {
+                handle: font,
+                previous: SelectObject(hdc.0, font),
+                hdc: hdc.0,
+            };
+            Some(Self {
+                _font: font,
+                hdc,
+            })
+        }
+    }
+}
+impl Measure for GdiMeasure {
+    fn width(&self, text: &str) -> i32 {
+        unsafe {
+            let text = wide(text);
+            let mut extent: SIZE = zeroed();
+            if GetTextExtentPoint32W(self.hdc.0, text.as_ptr(), text.len() as i32 - 1, &mut extent)
+                == 0
+            {
+                // 度量失败时宁可放弃账户块，也不让文字溢出到系统按钮上。
+                i32::MAX / 4
+            } else {
+                extent.cx
+            }
+        }
+    }
+}
+
 /// 屏幕上浮层矩形内是否只剩一种颜色。分层表面被 DWM 丢弃后窗口整块变透明，
 /// 读回就只剩任务栏底色；`None` 表示读回失败，调用方不做判断。
 fn displayed_blank(rect: &RECT) -> Option<bool> {
@@ -638,22 +1088,7 @@ unsafe fn paint(
         for pixel in pixels.iter_mut() {
             *pixel = 0;
         }
-        let font = CreateFontW(
-            -font_px(settings),
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            ANTIALIASED_QUALITY as u32,
-            0,
-            wide("Microsoft YaHei UI").as_ptr(),
-        );
+        let font = make_font(settings, 600);
         if font.is_null() {
             return Err("font");
         }
@@ -694,13 +1129,13 @@ unsafe fn paint(
             if TextOutW(hdc.0, x, y, text.as_ptr(), text.len() as i32 - 1) == 0 {
                 return Err("text");
             }
-            let color = match cell.band {
+            let color = cell.color.unwrap_or(match cell.band {
                 None => palette.label,
                 Some(Band::Good) => palette.good,
                 Some(Band::Warn) => palette.warn,
                 Some(Band::Low) => palette.low,
                 Some(Band::Unknown) => palette.unknown,
-            };
+            });
             spans.push((x, x + widths[index], color));
             x += widths[index];
         }
@@ -787,22 +1222,7 @@ unsafe fn paint_tip(
             return Err("dc");
         }
         let hdc = MemDc(hdc);
-        let font = CreateFontW(
-            -font_px(settings),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            ANTIALIASED_QUALITY as u32,
-            0,
-            wide("Microsoft YaHei UI").as_ptr(),
-        );
+        let font = make_font(settings, 400);
         if font.is_null() {
             return Err("font");
         }
@@ -930,11 +1350,14 @@ unsafe fn paint_tip(
         }
     }
 }
-/// `COLORREF` 按给定不透明度预乘，返回 `0xAARRGGBB` 的 BGRA 像素值。
+/// `COLORREF`（`0x00BBGGRR`）按给定不透明度预乘，返回 `0xAARRGGBB` 的 BGRA 像素值。
+///
+/// 分层窗口的 32 位 DIB 按 B、G、R、A 字节序存放：读成 `u32` 就是 `0xAARRGGBB`，
+/// 因此红（`COLORREF` 低字节）必须放到 bits 16..23，蓝（高字节）放到 bits 0..7。
 fn premultiply(color: COLORREF, alpha: u8) -> u32 {
     let alpha = u32::from(alpha);
     let channel = |shift: u32| (((color >> shift) & 0xff) * alpha + 127) / 255;
-    (alpha << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
+    (alpha << 24) | (channel(0) << 16) | (channel(8) << 8) | channel(16)
 }
 
 /// 以 `coverage/255` 的比例把不透明文本色叠加在预乘背景上。
@@ -1028,6 +1451,10 @@ pub struct Taskbar {
 impl Taskbar {
     /// 创建浮层窗口。失败返回 `None`，调用方保持托盘模式即可。
     pub fn attach(owner: HWND) -> Option<Self> {
+        // 隔离测试用：显式模拟浮层创建失败，验证托盘图标兜底路径；默认行为不变。
+        if std::env::var_os("CODEX_TASKBAR_FORCE_OVERLAY_FAILURE").is_some() {
+            return None;
+        }
         unsafe {
             let instance = GetModuleHandleW(null());
             let class = wide(CLASS);
@@ -1161,10 +1588,11 @@ impl Taskbar {
     pub fn sync(
         &mut self,
         data: &[PlatformData],
+        accounts: &[AccountData],
         settings: &TaskbarSettings,
         locked_x: &mut Option<i32>,
     ) {
-        if data.is_empty() {
+        if data.is_empty() && accounts.is_empty() {
             self.hide_with("nodata");
             return;
         }
@@ -1178,11 +1606,43 @@ impl Taskbar {
                 return;
             };
             self.geometry_streak = 0;
-            let cells = cells(data, settings);
+            let mut cells = cells(data, settings);
+            let dpi = geometry.dpi;
+            // 账户块只在空白带剩余空间内排布：先缩短名称，再折叠成 +N，绝不压到系统按钮。
+            if !accounts.is_empty()
+                && let Some(measure) = GdiMeasure::new(settings)
+            {
+                let separator = Cell {
+                    text: "│".into(),
+                    band: None,
+                    gap: i32::from(settings.gap_px.max(6)),
+                    color: None,
+                };
+                let lead = if cells.is_empty() {
+                    0
+                } else {
+                    measure.width(&separator.text) + scale(separator.gap, dpi)
+                };
+                let budget = (geometry.band.1 - geometry.band.0)
+                    - 2 * scale(PAD_X, dpi)
+                    - layout_width(&measure, &cells, dpi)
+                    - lead;
+                let blocks = fit_accounts(accounts, settings, dpi, &measure, budget);
+                if !blocks.is_empty() {
+                    if !cells.is_empty() {
+                        cells.push(separator);
+                    }
+                    cells.extend(blocks);
+                }
+            }
+            // 平台块被全部隐藏且账户块放不下时没有可画内容：隐藏浮层，避免留下纯背景空矩形。
+            if cells.is_empty() {
+                self.hide_with("nodata");
+                return;
+            }
             let light = system_light_theme();
             let palette = palette(light, settings);
             let alpha = settings.alpha();
-            let dpi = geometry.dpi;
             let font = font_px(settings);
             let mut height = scale(font * 3 / 2 + 4, dpi)
                 .min(geometry.taskbar.bottom - geometry.taskbar.top)
@@ -1548,8 +2008,9 @@ mod tests {
 
     #[test]
     fn premultiplied_pixels_are_consistent() {
+        // COLORREF 是 0x00BBGGRR；BGRA 像素按 0xAARRGGBB 存放，红蓝必须对调。
         let opaque = premultiply(0x0030_2010, 255);
-        assert_eq!(opaque, 0xff30_2010);
+        assert_eq!(opaque, 0xff10_2030);
         let half = premultiply(0x00ff_ffff, 128);
         assert_eq!((half >> 24) & 0xff, 128);
         assert_eq!(blend(0xffff_ffff, 0, 0), 0);
@@ -1559,7 +2020,7 @@ mod tests {
     #[test]
     fn details_show_reset_time_and_no_countdown() {
         let data = [platform(false, &[("5h", Some(40.0))])];
-        let text = details(&data);
+        let text = details(&data, &[]);
         assert!(text.contains("最后更新"));
         assert!(text.contains("40%"));
         assert!(!text.contains("后恢复"));
@@ -1679,5 +2140,198 @@ mod tests {
         assert!(taskbar.needs_repaint());
         taskbar.visible = false;
         assert!(!taskbar.needs_repaint());
+    }
+    fn account(name: &str, remaining: Option<f64>) -> AccountData {
+        AccountData {
+            name: name.into(),
+            glyph: Glyph::Circle,
+            color: None,
+            remaining,
+            weekly: Some(80.0),
+            resets_at: Some(1_700_000_000),
+            weekly_resets_at: Some(1_700_600_000),
+            updated_at: Some(1_699_999_000),
+            status: "监控中".into(),
+        }
+    }
+
+    /// 每个字符固定宽度：测试用它精确控制可用预算，不依赖真实字体。
+    struct Fixed(i32);
+    impl Measure for Fixed {
+        fn width(&self, text: &str) -> i32 {
+            text.chars().count() as i32 * self.0
+        }
+    }
+
+    fn texts(cells: &[Cell]) -> Vec<&str> {
+        cells.iter().map(|cell| cell.text.as_str()).collect()
+    }
+
+    #[test]
+    fn account_block_shows_glyph_name_and_five_hour() {
+        let cells = fit_accounts(
+            &[account("工作", Some(97.0))],
+            &TaskbarSettings::default(),
+            96,
+            &Fixed(10),
+            1000,
+        );
+        assert_eq!(texts(&cells), ["○", "工作", "5h 97%"]);
+    }
+
+    #[test]
+    fn compact_account_block_drops_the_name() {
+        let settings = TaskbarSettings {
+            compact: true,
+            ..Default::default()
+        };
+        let cells = fit_accounts(&[account("工作", Some(97.0))], &settings, 96, &Fixed(10), 1000);
+        assert_eq!(texts(&cells), ["○", "97%"]);
+    }
+
+    #[test]
+    fn unknown_account_quota_is_never_zero_or_hundred() {
+        let cells = fit_accounts(
+            &[account("工作", None)],
+            &TaskbarSettings::default(),
+            96,
+            &Fixed(10),
+            1000,
+        );
+        assert_eq!(texts(&cells)[2], "5h --");
+        assert_eq!(cells[2].band, Some(Band::Unknown));
+    }
+
+    #[test]
+    fn account_color_applies_to_glyph_and_name_only() {
+        let mut data = account("工作", Some(12.0));
+        data.color = Some(0x112233);
+        let cells = fit_accounts(&[data], &TaskbarSettings::default(), 96, &Fixed(10), 1000);
+        assert_eq!(cells[0].color, Some(0x0033_2211));
+        assert_eq!(cells[1].color, Some(0x0033_2211));
+        // 数值仍按额度分级着色，账户颜色不覆盖它。
+        assert_eq!(cells[2].color, None);
+        assert_eq!(cells[2].band, Some(Band::Low));
+    }
+
+    #[test]
+    fn names_are_shortened_before_any_account_is_folded() {
+        let accounts = [
+            account("很长很长的账户名称", Some(97.0)),
+            account("另一个账户名称", Some(50.0)),
+        ];
+        // 全名总宽 338，预算 300：必须先缩短名称，且不允许出现 +N。
+        let cells = fit_accounts(&accounts, &TaskbarSettings::default(), 96, &Fixed(10), 300);
+        assert!(!texts(&cells).iter().any(|text| text.starts_with('+')));
+        assert_eq!(texts(&cells)[1], "很长很长的…");
+        assert_eq!(texts(&cells)[5], "另一个账户…");
+    }
+
+    #[test]
+    fn overflowing_accounts_fold_into_plus_n() {
+        let accounts = [
+            account("很长很长的账户名称", Some(97.0)),
+            account("另一个账户名称", Some(50.0)),
+            account("第三个账户", Some(30.0)),
+        ];
+        // 预算 200：名称缩到最短仍放不下，必须从尾部折叠完整账户块。
+        let cells = fit_accounts(&accounts, &TaskbarSettings::default(), 96, &Fixed(10), 200);
+        let texts = texts(&cells);
+        assert_eq!(texts[0], "○");
+        assert_eq!(texts.last().copied(), Some("+2"));
+        assert!(!texts.contains(&"5h 30%"));
+    }
+
+    #[test]
+    fn accounts_that_cannot_fit_at_all_are_dropped() {
+        let accounts = [account("工作", Some(97.0)), account("备用", Some(50.0))];
+        let cells = fit_accounts(&accounts, &TaskbarSettings::default(), 96, &Fixed(10), 10);
+        assert!(cells.is_empty());
+    }
+
+    #[test]
+    fn empty_account_list_produces_no_cells() {
+        let cells = fit_accounts(&[], &TaskbarSettings::default(), 96, &Fixed(10), 1000);
+        assert!(cells.is_empty());
+    }
+
+    #[test]
+    fn account_details_show_weekly_reset_updated_and_status() {
+        let text = details(&[], &[account("工作", Some(97.0))]);
+        assert!(text.contains("工作 · 监控中"));
+        assert!(text.contains("5h 剩余 97%"));
+        assert!(text.contains("周 剩余 80%"));
+        assert!(text.contains("恢复"));
+        assert!(text.contains("最后更新"));
+    }
+
+    #[test]
+    fn account_details_mark_unknown_quota_without_inventing_numbers() {
+        let mut data = account("工作", None);
+        data.weekly = None;
+        let text = details(&[], &[data]);
+        assert!(text.contains("5h 剩余 --"));
+        assert!(text.contains("原因未知"));
+        assert!(!text.contains('%'));
+    }
+
+    /// 纯背景位图；调用方再把"有内容"的列涂掉。
+    fn canvas(width: usize, height: usize, background: u32) -> Vec<u32> {
+        vec![background; width * height]
+    }
+
+    #[test]
+    fn pixel_scan_finds_the_longest_free_run() {
+        let (width, height) = (40usize, 8usize);
+        let background = 0x00ff_ffff;
+        let mut pixels = canvas(width, height, background);
+        for row in 0..height {
+            for column in 10..14 {
+                pixels[row * width + column] = 0x0000_0000;
+            }
+        }
+        let (color, hits) = dominant_color(&pixels, width, 2, 6).unwrap();
+        assert_eq!(color, background);
+        assert!(hits * 2 >= ((6 - 2) * width) as u32);
+        // 在 [8, 30) 内：按钮右侧的 14..30 是最长空白段。
+        assert_eq!(
+            longest_free_run(&pixels, width, 2, 6, 8, 30, background, 12),
+            Some((14, 30))
+        );
+    }
+
+    #[test]
+    fn pixel_scan_tolerates_antialiasing_but_not_content() {
+        let (width, height) = (10usize, 4usize);
+        let background = 0x00ff_ffff;
+        let mut pixels = canvas(width, height, background);
+        // 轻微色差（抗锯齿边缘）仍算空白。
+        pixels[2 * width + 3] = 0x00ff_f8f8;
+        // 明显内容算占用。
+        pixels[2 * width + 7] = 0x0000_00ff;
+        assert_eq!(
+            longest_free_run(&pixels, width, 1, 3, 0, 10, background, 12),
+            Some((0, 7))
+        );
+    }
+
+    #[test]
+    fn measurement_failure_never_looks_like_free_space() {
+        struct Broken;
+        impl Measure for Broken {
+            fn width(&self, _text: &str) -> i32 {
+                i32::MAX / 4
+            }
+        }
+        let cells: Vec<Cell> = (0..5)
+            .map(|index| Cell {
+                text: format!("c{index}"),
+                band: None,
+                gap: 4,
+                color: None,
+            })
+            .collect();
+        // 五个哨兵宽度相加超过 i32 范围，必须饱和而不是回绕成负数。
+        assert_eq!(layout_width(&Broken, &cells, 96), i32::MAX);
     }
 }

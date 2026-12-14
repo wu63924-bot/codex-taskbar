@@ -23,6 +23,9 @@ use windows_sys::Win32::{
     System::JobObjects::*,
 };
 
+#[path = "codex_managed.rs"]
+pub mod managed;
+use managed::verify_home;
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -102,9 +105,60 @@ impl Server {
         wake: Option<usize>,
         stop: Option<Arc<AtomicBool>>,
     ) -> Result<Self, ProviderError> {
-        let path = discover()
+        Self::start_configured(wake, stop, None)
+    }
+
+    fn start_configured(
+        wake: Option<usize>,
+        stop: Option<Arc<AtomicBool>>,
+        home: Option<&std::path::Path>,
+    ) -> Result<Self, ProviderError> {
+        Self::start_executable(wake, stop, home, None)
+    }
+
+    fn start_executable(
+        wake: Option<usize>,
+        stop: Option<Arc<AtomicBool>>,
+        home: Option<&std::path::Path>,
+        executable: Option<PathBuf>,
+    ) -> Result<Self, ProviderError> {
+        // 只串行化冷启动和握手；OAuth 等用户时不占用这个锁。
+        static INITIALIZING: Mutex<()> = Mutex::new(());
+        let _initializing = INITIALIZING.lock().unwrap();
+        if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(monitor_stopped());
+        }
+        let path = executable
+            .or_else(discover)
+            .and_then(|p| std::path::absolute(p).ok())
             .ok_or_else(|| ProviderError::from_message(ErrorKind::Internal, "未找到 Codex CLI"))?;
-        let mut child = Command::new(path)
+        let mut command = Command::new(path);
+        if let Some(home) = home {
+            verify_home(home)?;
+            command
+                .env_clear()
+                .env("CODEX_HOME", home)
+                .current_dir(home);
+            for name in [
+                "SystemRoot",
+                "SystemDrive",
+                "TEMP",
+                "TMP",
+                "LOCALAPPDATA",
+                "APPDATA",
+                "USERPROFILE",
+                "PATH",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+            ] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+        }
+        command
             .args([
                 "app-server",
                 "--stdio",
@@ -130,7 +184,11 @@ impl Server {
             .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        if home.is_some() {
+            command.args(["-c", "cli_auth_credentials_store=\"keyring\""]);
+        }
+        let mut child = command
             .spawn()
             .map_err(|_| ProviderError::from_message(ErrorKind::Internal, "无法启动 Codex CLI"))?;
         // Fail closed: a monitor must not leave an unmanaged process tree behind.
@@ -175,6 +233,8 @@ impl Server {
                     }
                 }
             }
+            // 接收者醒来时必须已能观察到 EOF，不能将进程退出误报为 RPC 超时。
+            drop(tx);
             if let Some(event) = wake {
                 unsafe {
                     windows_sys::Win32::System::Threading::SetEvent(event as HANDLE);
@@ -496,6 +556,7 @@ impl Provider for CodexProvider {
 
 #[cfg(test)]
 mod tests {
+    use super::managed::{login_completion, official_login_url};
     use super::*;
     #[test]
     fn response_ids_and_notifications_are_separate() {
@@ -522,5 +583,31 @@ mod tests {
         assert!(!error.message.contains("SECRET"));
         assert_eq!(error.kind, ErrorKind::Unknown);
         assert!(response(&json!({"id":1}), 1).unwrap().is_err());
+    }
+
+    #[test]
+    fn managed_oauth_accepts_only_exact_completion_and_official_https() {
+        let event = |id, success| json!({"method":"account/login/completed","params":{"loginId":id,"success":success}});
+        assert_eq!(
+            login_completion(&event(json!("one"), true), "one"),
+            Some(true)
+        );
+        assert_eq!(
+            login_completion(&event(json!("one"), false), "one"),
+            Some(false)
+        );
+        assert_eq!(login_completion(&event(json!("other"), true), "one"), None);
+        assert_eq!(login_completion(&event(Value::Null, true), "one"), None);
+        assert!(official_login_url(
+            "https://auth.openai.com/oauth/authorize?state=mock"
+        ));
+        for url in [
+            "https://auth.openai.com.evil.invalid/oauth/authorize?x",
+            "http://auth.openai.com/oauth/authorize?x",
+            "https://auth.openai.com/oauth/authorize?x\r\n",
+            "https://auth.openai.com/logout?x",
+        ] {
+            assert!(!official_login_url(url));
+        }
     }
 }
