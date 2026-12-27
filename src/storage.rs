@@ -15,6 +15,15 @@ pub struct Settings {
     pub icon_windows: BTreeMap<String, String>,
     /// 任务栏浮层设置。
     pub taskbar: TaskbarSettings,
+    /// 单账户 Codex 暖会话受控开关；默认关闭。
+    pub warm_session: WarmSettings,
+}
+/// 暖会话配置：独立开关与本地账户标识（非凭据）。
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WarmSettings {
+    pub enabled: bool,
+    pub account: Option<String>,
 }
 /// 任务栏浮层设置。字段都有默认值，旧 `settings.json` 缺该键时保持原有托盘行为。
 #[derive(Clone, Serialize, Deserialize)]
@@ -190,5 +199,30 @@ mod tests {
         let legacy: Settings = serde_json::from_str(r#"{"notifications":true}"#).unwrap();
         assert_eq!(legacy.taskbar.mode, "tray");
         assert!(legacy.notifications);
+    }
+    #[test]
+    fn warm_session_settings_default_off_and_legacy_compatible() {
+        let defaults = Settings::default();
+        assert!(!defaults.warm_session.enabled);
+        assert!(defaults.warm_session.account.is_none());
+
+        let legacy: Settings = serde_json::from_str(r#"{"notifications":true}"#).unwrap();
+        assert!(legacy.notifications);
+        assert!(!legacy.warm_session.enabled);
+        assert!(legacy.warm_session.account.is_none());
+
+        let explicit: Settings = serde_json::from_str(
+            r#"{"warm_session":{"enabled":true,"account":"0123456789abcdef0123456789abcdef"}}"#,
+        )
+        .unwrap();
+        assert!(explicit.warm_session.enabled);
+        assert_eq!(
+            explicit.warm_session.account.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        let roundtrip: Settings =
+            serde_json::from_str(&serde_json::to_string(&explicit).unwrap()).unwrap();
+        assert_eq!(roundtrip.warm_session.account, explicit.warm_session.account);
+        assert!(roundtrip.warm_session.enabled);
     }
 }

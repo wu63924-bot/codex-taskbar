@@ -1,7 +1,8 @@
 use crate::{
+    accounts::AccountId,
     codex,
     diagnostics, http,
-    managed::{Monitor, Signal},
+    managed::{Monitor, Signal, WarmSlot},
     opencode::OpencodeProvider,
     provider::{ErrorKind, FetchCtx, Provider, ProviderError},
     storage::{self, Settings},
@@ -56,6 +57,20 @@ impl Control {
         if let Some(managed) = &self.managed {
             managed.refresh();
         }
+        self.event.set();
+    }
+    pub fn note_activity(&self, source: &str) {
+        storage::log(&format!("activity_noted source={source}"));
+        if let Some(managed) = &self.managed {
+            managed.note_activity(Instant::now());
+        }
+    }
+    pub fn interrupt(&self) {
+        if let Some(managed) = &self.managed {
+            managed.interrupt();
+        }
+    }
+    pub fn settings_changed(&self) {
         self.event.set();
     }
     fn publish(&self, hwnd: usize, views: Views) {
@@ -236,6 +251,8 @@ fn run(c: Arc<Control>, hwnd: usize) {
         stop: c.stop.clone(),
     };
     let smoke = std::env::args().any(|a| a == "--monitor-smoke");
+    let mut warm = WarmSlot::default();
+    let mut warm_invalid = false;
     storage::log("monitor_started");
     storage::log(&diagnostics::proxy_summary());
     storage::log(&format!("proxy_source={}", http::proxy_source()));
@@ -245,10 +262,25 @@ fn run(c: Arc<Control>, hwnd: usize) {
         for slot in slots.iter_mut() {
             apply_activation(slot, &settings, now);
         }
+        let warm_account = settings
+            .warm_session
+            .account
+            .as_deref()
+            .and_then(|raw| AccountId::try_from(raw.to_owned()).ok());
+        let invalid = settings.warm_session.enabled
+            && !c
+                .managed
+                .as_ref()
+                .is_some_and(|m| m.warm_designation_known(warm_account));
+        if invalid && !warm_invalid {
+            storage::log("warm_designation_invalid");
+        }
+        warm_invalid = invalid;
         // 托管账户是默认额度来源：先运行一轮再进入平台槽，避免可选平台的同步 HTTPS
         // 查询把托管账户的首查与首帧发布推迟到网络超时之后。
         if let Some(managed) = &c.managed {
-            managed.step();
+            managed.configure(settings.warm_session.enabled, warm_account);
+            managed.step(&mut warm);
         }
         c.publish(hwnd, views_of(&slots));
         if c.stop.load(Ordering::Acquire) {
@@ -337,6 +369,7 @@ fn run(c: Arc<Control>, hwnd: usize) {
         let millis = next_deadline(&slots)
             .into_iter()
             .chain(c.managed.as_ref().and_then(|m| m.deadline()))
+            .chain(warm.deadline())
             .min()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .unwrap_or(Duration::from_secs(60))
@@ -371,6 +404,7 @@ fn run(c: Arc<Control>, hwnd: usize) {
         }
     }
     c.publish(hwnd, views_of(&slots));
+    drop(warm);
     drop(slots);
     storage::log("monitor_stopped");
 }

@@ -1,75 +1,45 @@
 # ARCHITECTURE：多平台额度托盘
 
-状态：P2 已实现（2026-11-27）；第 1–9 节描述现已落地的架构与验证方式，第 10–13 节为扩展方式、风险、调研结论与实现记录。
-标注：`已验证`＝源码或官方文档核实；`待验证`＝第三方资料或未实测；`假设`＝设计推测。
+状态（2026-12-24）：本文的 P2/P3 起始架构已由 P6 托管账户、任务栏浮层与 Phase 2 单账户暖会话扩展。当前实现以 `src/` 和第 20–21 节为准；OpenCode Go 可选启用，但真实额度尚未验收，不正式支持。Phase 2 源码已正式合并，候选已构建，运行 EXE/`dist` 尚未替换。
+标注：`已验证` 表示有源码或文档证据；`待验证` 表示仍缺真实服务或目标环境证据；阶段记录保留历史上下文。
 
 ## 1. 当前架构（已实现）
 
 ### 技术栈
 
-Rust stable + MSVC，`x86_64-pc-windows-msvc`，静态 CRT（`.cargo/config.toml` 的 `+crt-static`），Release `opt-level=s` + LTO + `panic=abort` + `strip`。依赖仅 `serde`、`serde_json`、`windows-sys`。产物 509,440 字节，仅依赖 Windows 系统 DLL。
+Rust stable + MSVC，目标 `x86_64-pc-windows-msvc`，静态 CRT（`.cargo/config.toml` 的 `+crt-static`），Release 使用体积优化、LTO、`panic=abort` 与 strip。依赖及版本以 `Cargo.toml` / `Cargo.lock` 为准；当前候选大小和哈希记录在 `VALIDATION.md`。
 
 ### 模块
 
-| 文件 | 职责 |
+| 文件 | 当前职责 |
 |---|---|
-| `main.rs` | 入口、单实例互斥 `Local\CodexTaskbar.SingleInstance`、启动项修正、`--probe`/`--tray-smoke` 模式 |
-| `codex.rs` | CLI 发现（`CODEX_TASKBAR_CLI` → PATH → `%LOCALAPPDATA%\OpenAI\Codex\bin` → npm 候选）、`codex app-server --stdio` 子进程、Job Object `KILL_ON_JOB_CLOSE`、JSON-RPC 请求/响应匹配、`account/read` + `account/rateLimits/read`、通知 drain、`Drop` 清理进程树 |
-| `worker.rs` | 后台线程；60 秒成功后刷新；60/120/300 秒失败退避；缓存每分钟落盘；账户指纹变化或认证失效时清快照 |
-| `tray.rs` | 隐藏消息窗口、`Shell_NotifyIconW` 托盘、`View` 渲染（图标文本、Tooltip ≤127 UTF-16、菜单）、30 分钟 TTL、通知阈值、DPI 适配、`TaskbarCreated` 恢复 |
-| `usage.rs` | `Snapshot`/`Window`/`ResetCredit` 数据结构、Codex 额度解析、退避序列 |
-| `storage.rs` | `%LOCALAPPDATA%\CodexTaskbar\` 下 `settings.json`/`cache.json`/`log.txt`，`MoveFileExW` 原子替换，日志超 1 MB 时清空重写 |
-| `diagnostics.rs` | 错误分类（401/403/429/5xx/认证/代理/超时/格式/未知）、RPC 错误码与 `Retry-After` 提取、代理变量存在性探测 |
-| `startup.rs` | HKCU Run 读写、路径修正、单实例互斥封装 |
-| `icon.rs` | 运行时绘制数字笔画生成 16/20/24/28/32 px 图标，无字体引擎 |
+| `main.rs` | 入口、单实例、启动项修正、`--probe` 模式 |
+| `accounts.rs` / `account_ui.rs` | 托管账户模型、隔离存储与原生账户管理窗口 |
+| `managed.rs` / `codex.rs` / `codex_managed.rs` | Codex 托管连接、归属核验、App Server RPC、逐账户采集/缓存与单账户暖会话；`codex_managed` 仅读认证缓存元数据做变化回退 |
+| `worker.rs` | 托管采集（独占 `WarmSlot`）与可选平台槽调度、状态发布及独立退避 |
+| `provider.rs` | 平台额度模型、结构化错误与 Provider 接口 |
+| `http.rs` / `opencode.rs` | WinHTTP 白名单请求（64 KiB 响应上限）与 OpenCode Go Provider；真实额度未验收 |
+| `tray.rs` | Win32 消息窗口、菜单（含暖会话子菜单）、通知、托盘兜底与浮层调度 |
+| `taskbar.rs` | 任务栏浮层绘制、位置、可见性和资源管理 |
+| `storage.rs` | 设置（含默认关闭的 `warm_session`）、OpenCode 缓存、原子文件写入与脱敏日志；旧 `cache.json` 不再读写 |
+| `startup.rs` / `icon.rs` | HKCU Run 管理、单实例封装及托盘图标生成 |
 
-### 数据流（现状）
+### 当前数据流
 
-```
-codex app-server (子进程, stdio)
-   ↓ JSON-RPC
-codex::Server::read() → usage::parse() → Snapshot
-   ↓
-worker (线程) → Control.view (Mutex<View>) → PostMessage(UPDATE)
-   ↓
-tray::update() → 图标 + NOTIFYICONDATAW.szTip
-   ↓
-storage::save("cache.json") / log()（仅分类字段）
+```text
+Codex 托管账户 → managed::Monitor → codex App Server / JSON-RPC
+       ↓ 逐账户校验、调度与缓存
+worker + tray → 额度视图 → 任务栏浮层 / 菜单 / 通知
+
+可选 OpenCode Go Provider → http::get (WinHTTP) → 独立解析与缓存
 ```
 
-### 单点耦合（P2 必须解耦）
+`managed` 负责账户绑定和 Codex 采集；平台专属 HTTP 协议留在 Provider 模块。托盘与任务栏按已发布的额度视图渲染，不自行发网络请求。
 
-- `worker.rs:104-111`、`:188-209` 直接调用 `codex::Server`，无平台抽象。
-- `tray.rs:40-110` 的 `View::usable/text/tooltip` 硬编码 Codex 的 5h/Weekly 语义。
-- `storage::Cache` 字段即 Codex 语义（`storage.rs:13-29`）。
+## 2. Provider 层与历史设计
 
-## 2. 目标架构（P2 已实现）
-
-在 worker 与具体平台之间插入 `provider` 层：worker 面向 `Provider` 列表，tray 面向「平台视图列表」。平台差异用**数据**（窗口列表、能力标志）表达，不用 `if platform == ...` 分支。
-
-```
-worker (单线程, 顺序轮询)
-  ├─ ProviderState[codex]    → Box<dyn Provider> = CodexProvider(codex::Server)
-  └─ ProviderState[opencode] → Box<dyn Provider> = OpenCodeProvider(http)
-        ↓ FetchOutcome{skeleton} / FetchError{category,retry_after}
-   Views { primary_source, platforms: Vec<PlatformView> } → PostMessage(UPDATE)
-        ↓
-   tray: 图标(主平台主窗口) + Tooltip(多平台紧凑) + 菜单(按平台分组)
-```
-
-### 新增与改动文件
-
-```
-src/provider.rs   新增  Provider trait、ProviderInfo、FetchCtx/FetchOutcome/FetchError、build_providers()
-src/http.rs       新增  WinHTTP 极简客户端（GET + Bearer，返回 status/body/Retry-After）
-src/opencode.rs   新增  OpenCode Go 响应解析 → Snapshot
-src/codex.rs      小改  impl Provider（包装现有 read/drain_updates）
-src/usage.rs      小改  Snapshot 增加 monthly（#[serde(default)]）
-src/worker.rs     中改  ProviderState 循环替代单 Server 轮询
-src/tray.rs       中改  Views 渲染；单平台路径保持逐字节等价
-src/diagnostics.rs 小改 classify 增加平台参数（401 文案平台化）、HTTP 分类入口
-其他文件          不动  main.rs/storage.rs/startup.rs/icon.rs
-```
+Provider 抽象当前服务于可选平台槽；Codex 托管账户由 `managed::Monitor` 负责，不再创建默认 Codex Provider。当前模块职责与数据流见第 1 节及第 20 节。下方 P2/P3 记录保留历史实现背景，不代表当前运行路径。
+> 第 3–19 节包含接口/模型说明与各批次历史记录；其中的方案、接口路径和运行数据可能已被后续实现取代。当前运行路径与状态以第 1、8、20 节及 `VALIDATION.md` 为准。
 
 ## 3. Provider 接口（已实现，`src/provider.rs`）
 
@@ -149,10 +119,10 @@ impl From<&QuotaSnapshot> for Snapshot { /* ... */ }
 
 - 条目缺失表示「额度未知」，`remaining == 0.0` 表示真实耗尽；`resets_at: None` 表示平台未提供。两者都不会落成 0 或 100。
 - 过期与缓存标记留在视图层：`View { usable(), unverified_cache, error }`，P2 单平台一份，P3 起每平台一份，30 分钟 TTL 判定不变。
-- **磁盘格式不迁移**：`storage::Cache` 与 `usage::Snapshot` 结构保持原样，内存 `QuotaSnapshot` 与磁盘 `Snapshot` 通过双向 `From` 转换（`provider.rs`）。旧 `cache.json` 可直接读入，未知 kind 不落盘，`--probe` 输出与之同构。
-- P3 待办：`cache-opencode.json` 需要独立校验。现有 `Cache::valid()`（`storage.rs:19-28`）要求 16 位十六进制 `account_key`，OpenCode 无指纹会永远校验失败，届时扩展为 `Cache::valid_for(platform)` 或独立结构。
+- **历史兼容**：旧 `cache.json` 格式曾供 P2 Codex Provider 使用；P6 已删除其生产读写代码。现有旧文件不会自动读取或删除。托管账户缓存按账户隔离；OpenCode（若启用）使用 `cache-opencode.json`。
+- 磁盘缺失窗口表示未知，绝不填成 0 或 100；缓存过期按当前 Provider/托管账户路径的验证规则处理。
 
-## 5. 模块依赖关系
+## 5. 模块依赖关系（P2/P3 基线）
 
 ```
 main → tray → worker → provider → { codex → codex::Server , opencode → http }
@@ -163,14 +133,14 @@ startup / icon 为叶子模块，不反向依赖
 
 约束：`provider` 不依赖 `tray`（避免 UI 与采集耦合）；`http` 不依赖 `usage`/`diagnostics`（纯传输层）；错误文案统一由 `diagnostics` 产出。
 
-## 6. 数据流与并发
+## 6. 数据流与并发（P2/P3 基线）
 
 - **单 worker 线程顺序轮询**（否决每平台一线程）：HTTP 查询亚秒级，Codex RPC 上限 30 秒，串行最坏叠加约 1 分钟可接受；保留现有 `SetEvent` 唤醒与 `WaitForSingleObject` 等待模型，线程数不增加，符合内存目标。
 - 每个平台独立 `ProviderState { failures, deadline, last_error, account_key, view }`，退避完全独立；手动刷新与睡眠唤醒对全部平台置 `refresh`。
 - 失败隔离：某平台失败只清该平台的快照与账户键，其他平台照常发布 `UPDATE`。
 - 退出回收：`Worker::Drop` → join 线程 → `Server::Drop` 关闭 Job Object 杀整棵子进程树；HTTP 平台无资源需回收。
 
-## 7. 刷新与缓存机制
+## 7. 刷新与缓存机制（P2/P3 基线）
 
 | 项 | 规则 | 现状可否复用 |
 |---|---|---|
@@ -188,14 +158,14 @@ startup / icon 为叶子模块，不反向依赖
 
 由 CLI 管理登录；本工具 `account/read` 传 `refreshToken:false`，账户指纹 = 账户响应 JSON 的 `DefaultHasher`（16 位 hex），不落盘凭据，不写 `auth.json`。
 
-### OpenCode Go（P3 已实现，仅 Mock 与离线验证）
+### OpenCode Go（可选代码，真实额度未验收）
 
-额度接口候选（`已验证` 仅指端点存在）：
+Provider、解析与离线测试已经编码；历史真实 key 请求曾返回 401。真实额度响应、百分比、重置时刻及与官方控制台的数值一致性尚未验收，因此不视为正式支持。
 
 | 接口 | 认证 | 用途 | 证据 |
 |---|---|---|---|
-| `GET https://opencode.ai/zen/go/v1/usage` | `Authorization: Bearer <API key>`（认证形式来自第三方资料，`待验证`） | 额度百分比（5h/周/月） | 无凭据请求返回 **401**，仅证明端点存在（`已验证`）；响应结构与认证形式来自 CodexBar 文档（`待验证`） |
-| `GET https://opencode.ai/console/api/go/status` | Console 会话 + workspace | 订阅 meter（`usedMicroCents`/`limitMicroCents`） | 无凭据请求返回 **401**（`已验证`）；结构 `待验证` |
+| `GET https://opencode.ai/inference/go/v1/usage` | `Authorization: Bearer <API key>` | Go 额度窗口 | 源码使用此端点；历史 key 请求返回 401；真实额度结构与数值仍待验证 |
+| Console 状态与 CSV 用量接口 | Console 会话或官方文档规定的 API key | 订阅 meter / 用量导出 | 调研资料；不是当前 Provider 的额度采集路径 |
 | `GET https://opencode.ai/console/api/v2/usage/export?range=7d` | `Bearer oc_sk_...`，需 `Usage › Read` | 按天 CSV 成本导出 | `已验证`（官方文档），非额度百分比 |
 
 凭据方案对比（均零新增 crate，`已验证` `windows-sys` 0.61.2 提供相应 feature）：
@@ -219,16 +189,15 @@ startup / icon 为叶子模块，不反向依赖
 
 推荐 WinHTTP。**代理语义差异（重要）**：现有 Codex 路径沿用进程继承的 `HTTP_PROXY` 等环境变量；WinHTTP 默认读系统代理配置而非环境变量。实现须显式判断：检测到代理环境变量时用 `WINHTTP_OPTION_PROXY` 显式设置，否则用自动代理。`proxy_summary()` 的日志口径同步扩展为「代理来源」，仍只记变量名与存在性，不记值。
 
-## 9. 测试策略
+## 9. 测试策略与现状
 
-1. 单元测试：OpenCode 响应解析（缺字段、百分比越界、`resetInSec` 缺失 → 未知而非 0）、多平台 Tooltip 127 UTF-16 截断、`classify` 平台化后各状态、`Snapshot` 向后兼容（旧 `cache.json` 反序列化）。
-2. HTTP 模拟（不联网、不用真实 key）：`http.rs` 抽出 `fn get(&self, url, headers) -> Result<HttpResponse, HttpError>`，测试注入本地桩；新增 `--probe-opencode <json 文件>` 模式读取本地响应体（复用现有 `--probe` 思路）。
-3. RPC 模拟：沿用 `tools\test-rpc.ps1` 13 场景。
-4. 交互与恢复：`test-tray.ps1`、`test-recovery.ps1`、`test-interaction.ps1` 全部复跑。
-5. 资源：`measure.ps1 -Seconds 600`，Working Set 增幅 <2 MiB。
-6. P2 行为等价清单（逐项对照改造前后）：图标文本/颜色/尺寸、Tooltip 全文、菜单条目与勾选态、401 清缓存、退避序列、30 分钟 TTL、单实例、开机启动修正、日志行格式、`--probe` 输出。
+1. 单元测试覆盖 Provider 解析、缓存校验、调度退避、账户隔离、任务栏布局、通知去重与 HTTP 响应边界。
+2. `http.rs` 的响应处理在不联网条件下测试空响应、错误传播、恰好 64 KiB 与超限拒绝；WinHTTP 实际网络请求另行验证。
+3. RPC 模拟沿用 `tools\\test-rpc.ps1`；托盘、交互与恢复脚本需在没有运行实例的隔离桌面环境执行。
+4. `test-tray.ps1 -RestartExplorer` 会重启 Explorer，必须先保存桌面工作；不作为普通自动回归步骤。
+5. 性能与 Windows 版本/DPI/多屏实测记录在 `PERFORMANCE.md`、`VALIDATION.md`，旧采样不能替代当前版本验证。
 
-## 10. 后续平台扩展方式（只文档化，不写代码）
+## 10. 可选平台扩展设计（历史方案）
 
 新增平台的最小步骤：
 
@@ -240,7 +209,7 @@ startup / icon 为叶子模块，不反向依赖
 
 不引入：插件动态加载、脚本化 Provider、配置文件声明式解析。
 
-## 11. 风险与待确认决策
+## 11. 历史风险与待确认决策（P1/P3）
 
 | # | 事项 | 影响 | 建议 |
 |---|---|---|---|
@@ -251,7 +220,7 @@ startup / icon 为叶子模块，不反向依赖
 | 5 | WinHTTP 代理来源与现有 env 代理口径是否统一 | 影响网络行为一致性 | 显式支持两种来源，日志标明来源 |
 | 6 | Tooltip 双平台内容取舍 | 127 UTF-16 上限 | 主平台不截断，次要平台截断 |
 
-## 12. OpenCode Go 调研结论摘要
+## 12. OpenCode Go 历史调研摘要（当前端点见第 8 节）
 
 `已验证`（官方文档 + 公开探测）：
 
@@ -353,7 +322,7 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 1. **数据接入**：`PlatformData { short, name, windows[{label, remaining, resets_at}], updated_at, stale }`。模块内没有任何平台专属判断；平台名、窗口集合、顺序、隐藏全部由 `tray` 提供。
 2. **布局（纯函数，可单测）**：`cells()` 组装文本单元与额度分级，`place()` 在任务栏空白带内按锚点与偏移定位并夹取边界。
 3. **绘制**：`paint()` 用 GDI 在 32 位 DIB 上绘制文本得到覆盖率，再按 `premultiply/blend` 合成半透明背景与彩色文字，最后 `UpdateLayeredWindow` 整帧提交。
-4. **Win32 窗口**：`Taskbar::attach/sync/hide/destroy` 持有浮层与悬停提示窗口，窗口过程把左键/右键动作 `PostMessage(ACTION)`、悬停事件 `PostMessage(HOVER)` 回宿主。
+4. **Win32 窗口**：`Taskbar::attach/sync/layout_hidden/suppress/hover_tick/hide/destroy` 持有浮层与悬停提示窗口，窗口过程把左键/右键动作 `PostMessage(ACTION)`、悬停事件 `PostMessage(HOVER)` 回宿主；抑制期间由宿主 100ms 看门狗调用 `hover_tick()` 检测隐藏浮层区域的悬停。
 
 ### 16.3 任务栏定位
 
@@ -382,18 +351,19 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 | `WM_SETTINGCHANGE` / `WM_DISPLAYCHANGE` / `WM_DPICHANGED` | 重算几何、主题与字号 |
 | 定时器 5（5000 ms） | 兜底校验几何、自动隐藏与全屏状态；签名不变且距上次重绘不足 5 秒才跳过 |
 | 左键 / 右键浮层 | `PostMessage(ACTION)`：左键 `refresh_now(source=taskbar)` 立即刷新，右键打开设置菜单 |
-| 悬停浮层 | `WM_MOUSEMOVE` 起 600 ms 定时器 → `PostMessage(HOVER, 1)`；`WM_MOUSELEAVE` → `PostMessage(HOVER, 0)` |
+| 悬停浮层 | 普通态：`WM_MOUSEMOVE` 起 600 ms 定时器 → `PostMessage(HOVER, 1)`；`WM_MOUSELEAVE` → `PostMessage(HOVER, 0)`。抑制隐藏态：100ms 看门狗调用 `Taskbar::hover_tick()` 检测指针是否在原锚点内（不要求 `WindowFromPoint` 命中任务栏，全屏应用常覆盖任务栏）→ 停留 600 ms 后同样 `PostMessage(HOVER, 1)`；移出锚点或退出抑制时隐藏提示 |
+| 隐藏与抑制 | `SHAppBarMessage(ABM_GETSTATE)` 报告自动隐藏且 `Shell_TrayWnd` 不可见；`SHQueryUserNotificationState` 为 `QUNS_RUNNING_D3D_FULL_SCREEN` 或 `QUNS_PRESENTATION_MODE`（不含 `QUNS_BUSY`，该值覆盖开始菜单、任务视图等普通交互）；前台窗口矩形完全覆盖其所在显示器（`covers()`，排除桌面与任务栏；最大化窗口只覆盖工作区，因此不触发），覆盖无边框全屏游戏、浏览器 F11 全屏与全屏视频。抑制生效时不再销毁 `Taskbar`：`suppress()` 隐藏浮层并保留窗口与提示路径，`layout_hidden()` 计算命中锚点但不绘制，退出抑制后 `sync()` 重新显示并清理抑制态。几何识别失败连续两轮（约 10 秒）才隐藏，避免布局抖动闪烁。首次抑制写 `taskbar_hidden reason=suppressed`，其它隐藏写 `taskbar_hidden reason=geometry|nodata|place|paint:<分类>`。手动刷新（浮层左键或菜单「立即刷新」）写 `refresh_requested source=taskbar|menu`。 |
 
-隐藏与销毁条件：`SHAppBarMessage(ABM_GETSTATE)` 报告自动隐藏且 `Shell_TrayWnd` 不可见；`SHQueryUserNotificationState` 为 `QUNS_RUNNING_D3D_FULL_SCREEN` 或 `QUNS_PRESENTATION_MODE`（不含 `QUNS_BUSY`，该值覆盖开始菜单、任务视图等普通交互）；前台窗口矩形完全覆盖其所在显示器（`covers()`，排除桌面与任务栏；最大化窗口只覆盖工作区，因此不触发），覆盖无边框全屏游戏、浏览器 F11 全屏与全屏视频。命中时不是隐藏而是销毁：`taskbar_sync()` 把 `state.taskbar` 置 `None`（`Drop` → `DestroyWindow`），释放分层窗口位图、字体与显存，退出全屏后按需重建。几何识别失败连续两轮（约 10 秒）才隐藏，避免布局抖动闪烁。首次发生写 `taskbar_hidden reason=suppressed|geometry|nodata|place|paint:<分类>`。手动刷新（浮层左键或菜单「立即刷新」）写 `refresh_requested source=taskbar|menu`。
+`suppress()` 保留隐藏窗口会占用少量窗口资源，不再释放分层位图/字体/显存；用户请求全屏时仍可悬停查看详情，需以此换取该能力。
 
 ### 16.6 回退与安全
 
 - 浮层创建失败：日志 `taskbar_attach_failed fallback=tray`，注册托盘图标兜底并保持重试；浮层恢复后自动移除兜底图标。
 - 托盘图标默认不注册：`update()` 只在 `state.tray_fallback` 为真（`Taskbar::attach` 失败）时才 `Shell_NotifyIconW(NIM_ADD)`，浮层恢复后立即 `NIM_DELETE`。`mode` 字段仅为兼容旧配置保留，不再影响行为。
-- 抑制期间不保留窗口：`taskbar_sync()` 先查 `taskbar::suppressed()`，命中即销毁 `Taskbar`，因此全屏期间浮层常驻开销为 0；实测抑制时工作集 14.80 MiB，正常显示 14.83 MiB。
+- 抑制期间保留隐藏窗口：`taskbar_sync()` 先查 `taskbar::suppressed()`，命中后调用 `Taskbar::suppress()` 隐藏浮层但保留窗口、提示窗口与布局锚点，以支持全屏期间鼠标停在原额度区域仍可查看详情（即使任务栏被全屏应用盖住）；不再释放分层位图/字体/显存，资源开销高于旧的销毁策略（旧的 14.80/14.83 MiB 工作集对比已不适用）。
 - 不新增网络请求：`taskbar_data` 只读 `Views`，与托盘共用同一份快照与缓存。
 - 主题：`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme`；读取失败按深色处理。
-- 悬停提示：使用自绘分层窗口 `CodexTaskbar.QuotaTip`（`WS_EX_TRANSPARENT`，不拦截输入）。浮层收到 `WM_MOUSEMOVE` 用 `SetTimer` 起 600 ms 延时、`WM_MOUSELEAVE` 收起，再通过 `taskbar::HOVER`（`WM_APP+4`）请宿主渲染 `details()` 文本。系统 tooltip 路径已移除：本机 comctl32 v5.82 上 `TTM_ADDTOOLW` 恒失败，保留窗口会在鼠标消息下崩在 comctl32（`0xc0000005`）。
+- 悬停提示：使用自绘分层窗口 `CodexTaskbar.QuotaTip`（`WS_EX_TRANSPARENT`，不拦截输入）。普通态由浮层 `WM_MOUSEMOVE` 起 600 ms 延时、`WM_MOUSELEAVE` 收起；抑制隐藏态由宿主 100ms 看门狗调用 `hover_tick()`，指针位于原锚点即计时，停留 600 ms 后触发，移出/退出抑制时收起；不要求任务栏此时可命中。两者都通过 `taskbar::HOVER`（`WM_APP+4`）请宿主渲染 `details()` 文本。系统 tooltip 路径已移除：本机 comctl32 v5.82 上 `TTM_ADDTOOLW` 恒失败，保留窗口会在鼠标消息下崩在 comctl32（`0xc0000005`）。
 
 ### 16.7 设置模型（`storage::TaskbarSettings`）
 
@@ -447,12 +417,20 @@ worker ──PostMessage(UPDATE)──▶ tray::procedure
 - 分层窗口像素按 `0xAARRGGBB` 存放，`COLORREF`（`0x00BBGGRR`）的红蓝通道在 `premultiply` 中对调；这是绘制路径的既有约定，账户颜色、调色板颜色与自定义文字颜色共用同一实现。
 - 隔离测试用的三个 opt-in 环境变量默认不生效：`CODEX_TASKBAR_SKIP_STARTUP_REPAIR` 跳过启动项修复，`CODEX_TASKBAR_SKIP_BROWSER` 跳过打开浏览器，`CODEX_TASKBAR_FORCE_OVERLAY_FAILURE` 仅在 `Taskbar::attach` 中模拟浮层创建失败以验证真实托盘兜底路径。
 
-## 20. 多账户批次 E：旧默认槽停用与 5h/周窗口选择
+## 20. 当前实现：托管账户与任务栏显示
 
-- **默认额度来源只有一个**：`worker` 不再构造旧 Codex 平台槽（`CodexProvider` 已删除），`Views.platforms` 只可能包含可选平台（当前为 OpenCode Go）。托管账户由 `managed::Monitor` 采集，仍是每轮最多一个验证/查询任务。第 2 节 P2 图中的 `ProviderState[codex]` 与第 15 节的 `cache.json`/`storage::Cache` 约定已被本节取代；旧 `cache.json` 文件不再读写，也不删除。
-- **调度顺序**：`worker::run` 每轮先按设置同步各槽激活状态，再执行一次 `Monitor::step()` 与 `Views` 发布，然后才进入平台槽 `fetch()` 与事件等待。这样可选平台的同步 HTTPS（最长 24 秒）不会把托管账户首查推迟；托管归属仍由本进程重新读取额度确认，没有跨进程账户指纹。
-- **入口收敛**：`Monitor::accounts()` 只返回带 `managed_home` 的账户，账户管理窗口与托盘「Codex 托管账户」子菜单因此不再出现旧默认槽；空 `Views` 时 `taskbar_data` 返回空列表（不伪造 `GPT` 占位），`taskbar::sync` 在平台块与账户块都为空时按 `reason=nodata` 隐藏浮层。
-- **窗口选择**：`Presentation.windows` 是唯一配置源。`Monitor::set_windows` 只接受 `five_hour`/`weekly`、去重、最多 2 项，走 `edit_display`（不改变绑定、代次与已核验快照）。语义：新托管账户默认 `["five_hour"]`；磁盘上的空列表按“旧配置未设置”运行态兼容为 5h；用户显式取消全部勾选持久化为 `["none"]` 标记，`managed::presentation_windows` 过滤掉标记后得到空集合，任务栏只绘制图标与名称。手改磁盘出现 `["none","weekly"]` 这类混合值时按剩余真实窗口处理，不整体当成“全不选”。`none` 只由该接口写入，UI 不会提交它。
-- **刷新**：`Control::refresh`（菜单「立即刷新」、浮层左键、托盘点击）在置位平台槽 deadline 的同时调用 `Monitor::refresh()`，把未处于退避的托管账户的 `due` 提前到当前轮；失败中的账户保留原退避，手动刷新不会绕过认证/限流等待。若只唤醒平台槽，托管额度最长要等满一个 60 秒周期。
-- **渲染与托盘**：`AccountData.windows` 决定账户块绘制哪些窗口，普通模式带 `5h`/`周` 标签，简洁模式只画数值，未知额度仍是 `--`；缩名与 `+N` 折叠规则不变。托盘兜底图标、tooltip 与额度提醒一律以**首个可见托管账户**为准（即使同时存在 OpenCode 平台槽），没有托管账户时才回退平台槽数值；兜底图标与提醒固定取 5h，不受 `windows` 勾选影响（与「主图标只反映 5h」一致）。只读展示，不参与采集。
-- **保留**：`accounts.json` 的 `legacy_codex` 记录、默认认证（`auth.json`/Keyring）与 `codex-accounts` 目录未改动，只是运行态不再调度、也不再展示。
+- 默认额度来源是 Codex 托管账户。`worker` 不再创建旧 Codex 平台槽；`Views.platforms` 用于可选 Provider 槽，当前 OpenCode Go 默认关闭，真实额度仍未验收。
+- `managed::Monitor` 逐账户处理托管验证与采集；每轮最多处理一个账户任务，账户缓存独立并要求当前进程重新核验后才展示。
+- `Presentation.windows` 控制账户显示的 5h/Weekly 窗口。零选择时浮层只显示图标与名称；兜底托盘图标、Tooltip 与低额度提醒固定跟随首个可见托管账户的 5h。
+- 托盘图标仅在浮层创建失败、无可显示内容或发送低额度通知时注册。通知图标使用 30 秒 Win32 定时器撤销；`SetTimer` 失败时立即清除临时图标。通知发送成功仍记入账户去重状态。
+- WinHTTP 响应体上限为 64 KiB；检查本次可读字节是否超过剩余预算后才分配/读取，超限返回格式错误。
+- 旧 `cache.json` 不再读写也不自动删除；托管账户缓存与可选 OpenCode 缓存使用各自路径。
+
+## 21. Phase 2：Codex 单账户暖会话（默认关闭）
+
+- **所有权与范围**：`WarmSlot` 仅由 `worker` 线程独占持有；同一时刻最多 1 个已初始化暖 CLI 会话，仅绑定一个指定托管账户（account + managed_home + Stamp + auth_epoch）；禁止跨账户复用。默认关闭，未启用或未指定账户时保持冷启动 60 秒路径。
+- **调度**：`WarmTarget` 绑定账户、隔离 home、配置 Stamp 与认证 epoch；`PERIOD=60s`、`PERIOD_ACTIVE=30s`、`ACTIVITY_WINDOW=60s`、`WARM_IDLE=120s`、`WARM_MAX_AGE=1800s`。仅健康且 60 秒活动窗口内的指定账户使用 30 秒周期；失败退避、`auth_lost`、暂停/非指定账户/关闭开关保持 60 秒或原退避。查询完成时按 `State::is_active(Instant::now())` 计算周期。
+- **失效**：关闭、stamp 变化、暂停/断开、恢复中断、登录/重新授权开始、空闲 120 秒、最大寿命 30 分钟、取消/错误、认证失效均销毁暖会话；登录尝试期间禁止重开旧暖会话；`auth_lost` 时 `warm_target` 为空。
+- **认证安全**：`codex_managed::WarmSession` 每次查询前/后核验 `verify_home`、`account/read` owner 一致，并比对 `CODEX_HOME\secrets\codex_auth.age` 的长度与修改时间（父目录/文件须为物理非重解析路径，不读取内容）；标记变化返回 Auth 错误，暖查询由 `Monitor` 销毁后冷重试一次；冷重试 owner 变化清空缓存并标记 `auth_lost`。标记不可观测时 `warm_query` 在打开暖会话前直接回退冷查询。
+- **资源代价**：复用 CLI 降低 spawn/CPU/延迟，但常驻 CLI 提高平均总 Working Set（约 +41.9 MiB）；交互窗口内 30 秒周期使额度 RPC 约翻倍；实测见 `PERFORMANCE.md`。
+- **已验证边界**：同账户真实重登验证 RPC 401 → `auth_retry` → 冷重试恢复；标记变化/缺失由离线集成测试与合成 GUI 验证，真实正常查询不改变标记。不同账户真实换绑、最终二进制真实重登标记路径、真实登出未验证；CLI 升级后需复核认证缓存文件行为。部署状态：正式源码已合并，候选 `target\phase2-release\release\codex-taskbar.exe` 已构建，运行 EXE/`dist` 未替换。

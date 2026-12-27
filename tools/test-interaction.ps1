@@ -17,9 +17,18 @@ public static class InteractionTest {
 '@
 if([InteractionTest]::FindWindow('CodexTaskbar.Window','Codex Taskbar') -ne [IntPtr]::Zero){throw 'Exit existing monitor before interaction test'}
 $taskFolder="$PSScriptRoot\..\target\ui-fixture"
+if(Test-Path -LiteralPath $taskFolder){Remove-Item -LiteralPath $taskFolder -Recurse -Force}
 New-Item -ItemType Directory -Path $taskFolder -Force | Out-Null
-$taskLog=Join-Path $taskFolder 'rpc.log'
+$taskData=Join-Path $taskFolder 'CodexTaskbar'
+$accountId='0123456789abcdef0123456789abcdef'
+$taskHome=Join-Path $taskData "codex-accounts\$accountId"
+New-Item -ItemType Directory -Path $taskHome -Force | Out-Null
+$taskLog=Join-Path $taskHome 'rpc.log'
+$taskMode=Join-Path $taskHome 'fixture-mode.txt'
+Set-Content -LiteralPath $taskMode -Value 'normal' -Encoding ASCII
 Set-Content -LiteralPath $taskLog -Value ''
+$accountsJson='{"version":1,"accounts":[{"id":"'+$accountId+'","platform":"codex","credential":"managed","managed_home":"'+$accountId+'","generation":1,"monitoring":true,"presentation":{"name":"Test Account","icon":"platform","color":null,"visible":true,"windows":["5h"]}}]}'
+[IO.File]::WriteAllText((Join-Path $taskData 'accounts.json'),$accountsJson,[Text.Encoding]::ASCII)
 $taskOldCli=$env:CODEX_TASKBAR_CLI;$taskOldLocal=$env:LOCALAPPDATA
 try{
  & "$env:USERPROFILE\.cargo\bin\rustc.exe" "$PSScriptRoot\rpc-fixture.rs" -o "$PSScriptRoot\..\target\rpc-fixture.exe"
@@ -29,10 +38,14 @@ try{
  $env:TASKBAR_FIXTURE_LOG=(Resolve-Path $taskLog).Path
  $env:TASKBAR_FIXTURE_CASE='normal'
  $taskProcess=Start-Process -FilePath (Resolve-Path -LiteralPath $Exe).Path -ArgumentList '--monitor-smoke' -WindowStyle Hidden -PassThru
- Start-Sleep -Seconds 2
- $taskWindow=[InteractionTest]::FindWindow('CodexTaskbar.Window','Codex Taskbar')
+ $taskDeadline=(Get-Date).AddSeconds(15)
+ do{
+  $taskWindow=[InteractionTest]::FindWindow('CodexTaskbar.Window','Codex Taskbar')
+  $taskInitial=@(Get-Content -LiteralPath $taskLog | Where-Object {$_ -eq 'quota'}).Count
+  if($taskWindow -ne [IntPtr]::Zero -and $taskInitial -ge 1){break}
+  Start-Sleep -Milliseconds 200
+ }while((Get-Date) -lt $taskDeadline)
  if($taskWindow -eq [IntPtr]::Zero){throw 'Monitor window unavailable'}
- $taskInitial=@(Get-Content -LiteralPath $taskLog | Where-Object {$_ -eq 'quota'}).Count
  if($taskInitial -ne 1){throw 'Initial read failed'}
  [void][InteractionTest]::PostMessage($taskWindow,0x8001,[IntPtr]::Zero,[IntPtr]::new(0x7b))
  Start-Sleep -Milliseconds 500
@@ -48,10 +61,19 @@ try{
  if($taskAuto -lt 3){throw '60-second timer did not read quota'}
  [void][InteractionTest]::PostMessage($taskWindow,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
  if(-not $taskProcess.WaitForExit(3000)){throw 'Normal shutdown failed'}
- $env:TASKBAR_FIXTURE_CASE='timeout'
+Set-Content -LiteralPath $taskMode -Value 'timeout' -Encoding ASCII
+$env:TASKBAR_FIXTURE_CASE='timeout'
  $taskProcess=Start-Process -FilePath (Resolve-Path -LiteralPath $Exe).Path -WindowStyle Hidden -PassThru
- Start-Sleep -Seconds 1
- $taskWindow=[InteractionTest]::FindWindow('CodexTaskbar.Window','Codex Taskbar')
+ $taskOtherBefore=@(Get-Content -LiteralPath $taskLog | Where-Object {$_ -eq 'other'}).Count
+ $taskDeadline=(Get-Date).AddSeconds(15)
+ do{
+  $taskWindow=[InteractionTest]::FindWindow('CodexTaskbar.Window','Codex Taskbar')
+  $taskOther=@(Get-Content -LiteralPath $taskLog | Where-Object {$_ -eq 'other'}).Count
+  if($taskWindow -ne [IntPtr]::Zero -and $taskOther -ge $taskOtherBefore+2){break}
+  Start-Sleep -Milliseconds 200
+ }while((Get-Date) -lt $taskDeadline)
+ if($taskWindow -eq [IntPtr]::Zero){throw 'Monitor window unavailable'}
+ if($taskOther -lt $taskOtherBefore+2){throw 'Pending RPC did not start'}
  $taskClock=[Diagnostics.Stopwatch]::StartNew()
  [void][InteractionTest]::PostMessage($taskWindow,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
  if(-not $taskProcess.WaitForExit(3000)){throw 'Pending RPC shutdown failed'}

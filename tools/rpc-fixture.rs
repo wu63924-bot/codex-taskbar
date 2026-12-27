@@ -1,13 +1,17 @@
 use std::io::{self,BufRead,Write};
+use std::path::PathBuf;
 fn main(){
- let mode=std::env::var("TASKBAR_FIXTURE_CASE").unwrap_or_default();
+ // 托管 CLI 以 CODEX_HOME 隔离并清空环境：优先读该目录内的夹具配置，未设置时保留旧环境变量回退。
+ let home=std::env::var_os("CODEX_HOME").map(PathBuf::from);
+ let mode=home.as_ref().and_then(|h|std::fs::read_to_string(h.join("fixture-mode.txt")).ok()).map(|s|s.trim().to_string()).filter(|s|!s.is_empty()).unwrap_or_else(||std::env::var("TASKBAR_FIXTURE_CASE").unwrap_or_default());
+ let log=home.as_ref().map(|h|h.join("rpc.log")).or_else(||std::env::var("TASKBAR_FIXTURE_LOG").ok().map(PathBuf::from));
  for line in io::stdin().lock().lines(){
   let Ok(line)=line else{break};
   let id=line.split("\"id\":").nth(1).and_then(|s|s.split(|c:char|!c.is_ascii_digit()).next()).and_then(|s|s.parse::<u64>().ok());
   let Some(id)=id else{continue};
-  if let Ok(path)=std::env::var("TASKBAR_FIXTURE_LOG"){use std::fs::OpenOptions;if let Ok(mut f)=OpenOptions::new().create(true).append(true).open(path){let _=writeln!(f,"{}",if line.contains("rateLimits/read"){"quota"}else{"other"});}}
   if line.contains("initialize"){println!("{{\"id\":{id},\"result\":{{}}}}");}
-  else if line.contains("account/read"){
+  if let Some(path)=&log{use std::fs::OpenOptions;if let Ok(mut f)=OpenOptions::new().create(true).append(true).open(path){let _=writeln!(f,"{}",if line.contains("rateLimits/read"){"quota"}else{"other"});}}
+  if line.contains("account/read"){
    if mode=="crash"{std::process::exit(2);}
    if mode=="timeout"{continue;}
    if mode=="unauth"{println!("{{\"id\":{id},\"result\":{{\"account\":null,\"requiresOpenaiAuth\":true}}}}");}

@@ -301,38 +301,62 @@ pub fn get(request: &Request) -> Result<HttpResponse, ProviderError> {
         error.retry_after = retry_after;
         return Err(error);
     }
+    read_body(
+        || {
+            let mut available: u32 = 0;
+            if unsafe { WinHttpQueryDataAvailable(handle.0 as _, &mut available) } == 0 {
+                return Err(last_error("read"));
+            }
+            Ok(available as usize)
+        },
+        |chunk| {
+            let mut read: u32 = 0;
+            if unsafe {
+                WinHttpReadData(
+                    handle.0 as _,
+                    chunk.as_mut_ptr() as *mut _,
+                    chunk.len() as u32,
+                    &mut read,
+                )
+            } == 0
+            {
+                return Err(last_error("read"));
+            }
+            Ok(read as usize)
+        },
+    )
+}
+
+/// 传输边界可注入，离线测试与 WinHTTP 共用同一响应体限额逻辑。
+fn read_body(
+    mut available: impl FnMut() -> Result<usize, ProviderError>,
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, ProviderError>,
+) -> Result<HttpResponse, ProviderError> {
     let mut body = Vec::new();
     loop {
-        let mut available: u32 = 0;
-        if unsafe { WinHttpQueryDataAvailable(handle.0 as _, &mut available) } == 0 {
-            return Err(last_error("read"));
-        }
+        let available = available()?;
         if available == 0 {
             break;
         }
-        let mut chunk = vec![0u8; available as usize];
-        let mut read: u32 = 0;
-        if unsafe {
-            WinHttpReadData(
-                handle.0 as _,
-                chunk.as_mut_ptr() as *mut _,
-                available,
-                &mut read,
-            )
-        } == 0
-        {
-            return Err(last_error("read"));
-        }
-        if read == 0 {
-            break;
-        }
-        if body.len() + read as usize > MAX_BODY {
+        let remaining = MAX_BODY.saturating_sub(body.len());
+        if available > remaining {
             return Err(ProviderError::from_message(
                 ErrorKind::Parse,
                 "接口响应格式异常（响应过大）",
             ));
         }
-        body.extend_from_slice(&chunk[..read as usize]);
+        let mut chunk = vec![0u8; available];
+        let read = read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        if read > chunk.len() || read > remaining {
+            return Err(ProviderError::from_message(
+                ErrorKind::Parse,
+                "接口响应格式异常（响应过大）",
+            ));
+        }
+        body.extend_from_slice(&chunk[..read]);
     }
     Ok(HttpResponse {
         body: String::from_utf8_lossy(&body).into_owned(),
@@ -342,6 +366,85 @@ pub fn get(request: &Request) -> Result<HttpResponse, ProviderError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_response_is_rejected_before_reading() {
+        let mut reads = 0;
+        let result = read_body(
+            || Ok(65_537),
+            |buffer| {
+                reads += 1;
+                Ok(buffer.len())
+            },
+        );
+        assert_eq!(result.err().unwrap().kind, ErrorKind::Parse);
+        assert_eq!(reads, 0, "超过响应上限时不得分配缓冲区并读取");
+    }
+
+    #[test]
+    fn response_limit_counts_previously_read_bytes() {
+        let mut sizes = [40_000, 30_000].into_iter();
+        let mut reads = 0;
+        let result = read_body(
+            || Ok(sizes.next().unwrap()),
+            |buffer| {
+                reads += 1;
+                Ok(buffer.len())
+            },
+        );
+        assert_eq!(result.err().unwrap().kind, ErrorKind::Parse);
+        assert_eq!(reads, 1, "第二块已超过剩余预算，不得继续读取");
+    }
+
+    #[test]
+    fn response_exactly_at_limit_is_accepted() {
+        let mut sizes = [32_768, 32_768, 0].into_iter();
+        let response = read_body(
+            || Ok(sizes.next().unwrap()),
+            |buffer| {
+                buffer.fill(b'x');
+                Ok(buffer.len())
+            },
+        )
+        .unwrap();
+        assert_eq!(response.body, "x".repeat(65_536));
+    }
+
+    #[test]
+    fn response_uses_actual_read_length_and_accepts_empty_body() {
+        let mut sizes = [16, 16, 0].into_iter();
+        let mut chunks = [b"abc".as_slice(), b"de".as_slice()].into_iter();
+        let response = read_body(
+            || Ok(sizes.next().unwrap()),
+            |buffer| {
+                let chunk = chunks.next().unwrap();
+                buffer[..chunk.len()].copy_from_slice(chunk);
+                Ok(chunk.len())
+            },
+        )
+        .unwrap();
+        assert_eq!(response.body, "abcde");
+        let empty = read_body(|| Ok(0), |_| panic!("空响应不应调用读取")).unwrap();
+        assert!(empty.body.is_empty());
+    }
+
+    #[test]
+    fn response_propagates_transport_errors() {
+        let error = read_body(
+            || Err(network("网络连接失败")),
+            |_| panic!("查询失败后不应读取"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind, ErrorKind::Network);
+        let error = read_body(
+            || Ok(16),
+            |_| Err(ProviderError::from_message(ErrorKind::Timeout, "网络超时")),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+    }
 
     #[test]
     fn status_mapping_covers_required_codes() {

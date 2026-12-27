@@ -181,7 +181,7 @@ impl AccountConfig {
     pub fn presentation(&self) -> &Presentation {
         &self.presentation
     }
-    fn stamp(&self) -> Stamp {
+    pub(crate) fn stamp(&self) -> Stamp {
         Stamp {
             id: self.id,
             platform: self.platform,
@@ -548,7 +548,7 @@ fn atomic_write(path: &Path, value: &impl Serialize, replace: bool) -> Result<()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct Stamp {
+pub(crate) struct Stamp {
     id: AccountId,
     platform: Platform,
     credential: CredentialRef,

@@ -49,6 +49,9 @@ const CANCEL_CONNECTION: usize = 108;
 /// 打开原生账户管理窗口。
 const ACCOUNTS: usize = 109;
 const ACCOUNT_ACTION_BASE: usize = 1000;
+const WARM_ENABLE: usize = 190;
+const WARM_ACCOUNT_BASE: usize = 200;
+const WARM_ACCOUNT_END: usize = WARM_ACCOUNT_BASE + 127;
 /// 图标窗口选项的菜单标识：每平台预留 10 个位置，顺序同 `supported_windows`。
 const WINDOW_CODEX: usize = 120;
 const WINDOW_OPENCODE: usize = 130;
@@ -76,7 +79,7 @@ const TASKBAR_PLATFORM_BASE: usize = 170;
 const TASKBAR_ORDER_BASE: usize = 180;
 const TASKBAR_PLATFORM_END: usize = TASKBAR_PLATFORM_BASE + 3;
 const TASKBAR_ORDER_END: usize = TASKBAR_ORDER_BASE + 3;
-/// 抑制条件必须连续成立这么久才真正销毁浮层，用来吸收全屏判定与自动隐藏的瞬时抖动。
+/// 抑制条件必须连续成立这么久才隐藏浮层并保留悬停路径，用来吸收全屏判定与自动隐藏的瞬时抖动。
 const SUPPRESS_DWELL: Duration = Duration::from_millis(1500);
 /// 空白自愈看门狗的检查周期（毫秒）：DWM 丢弃分层表面后只要几百毫秒就能被发现并补帧。
 const OVERLAY_WATCH_MS: u32 = 100;
@@ -534,16 +537,36 @@ fn taskbar_sync(hwnd: HWND, state: &mut State) {
             state.no_content = no_content;
             let _ = update(hwnd, state);
         }
-        // 全屏应用、全屏视频、演示模式或任务栏自动隐藏滑出时不保留浮层：直接销毁窗口，
-        // 可同时释放分层窗口位图、字体与显存占用，恢复后按需重建。
+        // 全屏应用、全屏视频、演示模式或任务栏自动隐藏滑出时隐藏浮层，但保留隐藏窗口与
+        // 悬停提示路径：任务栏真实可见时仍可在原额度区域停留查看详情。
         //
         // 抑制条件必须持续一段时间才生效：自动隐藏滑出、窗口切换动画等会让状态瞬时抖动，
-        // 一抖就销毁再重建，肉眼看到的就是浮层无故消失又出现。
+        // 一抖就切换可见状态，肉眼看到的就是浮层无故消失又出现。
         if crate::taskbar::suppressed() {
             if dwell_elapsed(&mut state.suppressed_since, Instant::now()) {
-                if state.taskbar.is_some() {
+                if let Some(taskbar) = &state.taskbar
+                    && !taskbar.is_suppressed()
+                {
                     crate::storage::log("taskbar_hidden reason=suppressed");
+                }
+                if let Some(taskbar) = &state.taskbar
+                    && !taskbar.alive()
+                {
                     state.taskbar = None;
+                }
+                if state.taskbar.is_none() && !(data.is_empty() && accounts.is_empty()) {
+                    state.taskbar = Taskbar::attach(hwnd);
+                }
+                if let Some(taskbar) = &mut state.taskbar {
+                    if !taskbar.is_suppressed() {
+                        taskbar.suppress();
+                    }
+                    taskbar.layout_hidden(
+                        &data,
+                        &accounts,
+                        &state.settings.taskbar,
+                        &mut state.taskbar_x,
+                    );
                 }
                 return;
             }
@@ -586,10 +609,11 @@ unsafe fn apply_taskbar(hwnd: HWND, state: &mut State, next: crate::storage::Set
         }
     }
 }
-/// 触发一次额度刷新；菜单「立即刷新」与浮层左键共用同一入口。
+/// 触发一次额度刷新；菜单「立即刷新」、托盘左键与浮层左键共用同一入口。
 fn refresh_now(state: &State, source: &str) {
     crate::storage::log(&format!("refresh_requested source={source}"));
     if let Some(w) = &state.worker {
+        w.control.note_activity(source);
         w.control.refresh();
     }
 }
@@ -635,7 +659,7 @@ struct State {
     /// 是否正为一条低额度提醒临时保留托盘图标：气泡必须经由已注册图标发送，
     /// 发送后由 `NOTICE_ICON_TIMER` 撤销；平时为假，不占用托盘隐藏区。
     notice_icon: bool,
-    /// 抑制条件开始成立的时刻：连续成立 `SUPPRESS_DWELL` 后才真正销毁浮层。
+    /// 抑制条件开始成立的时刻：连续成立 `SUPPRESS_DWELL` 后才隐藏浮层并保留悬停路径。
     suppressed_since: Option<Instant>,
 }
 fn data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -778,6 +802,17 @@ fn notice_step(period: Option<i64>, band: u8, seen: (Option<i64>, u8)) -> Notice
     }
     Notice::Send(mask | band)
 }
+/// 返回是否已发送，供调用者去重；定时器与图标清理由原生 API 执行。
+fn finish_notice(
+    sent: bool,
+    start_timer: impl FnOnce() -> bool,
+    clear_icon: impl FnOnce(),
+) -> bool {
+    if !sent || !start_timer() {
+        clear_icon();
+    }
+    sent
+}
 fn notify(hwnd: HWND, state: &mut State) {
     if !state.settings.notifications {
         return;
@@ -830,14 +865,18 @@ fn notify(hwnd: HWND, state: &mut State) {
     );
     d.szInfo[..message.len()].copy_from_slice(&message);
     // 只有 Windows 接受发送请求后才标记已提醒；失败不置位，下一轮自然重试。
-    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) } != 0 {
+    if finish_notice(
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) } != 0,
+        || unsafe { SetTimer(hwnd, NOTICE_ICON_TIMER, NOTICE_ICON_MS, None) != 0 },
+        || {
+            unsafe {
+                KillTimer(hwnd, NOTICE_ICON_TIMER);
+            }
+            state.notice_icon = false;
+            let _ = update(hwnd, state);
+        },
+    ) {
         state.notices.insert(id, (period, mask));
-        unsafe {
-            SetTimer(hwnd, NOTICE_ICON_TIMER, NOTICE_ICON_MS, None);
-        }
-    } else {
-        state.notice_icon = false;
-        let _ = update(hwnd, state);
     }
 }
 unsafe fn append(menu: HMENU, id: usize, text: &str, flags: u32) {
@@ -870,7 +909,12 @@ fn append_connection_menu(menu: HMENU, available: bool) {
     }
 }
 
-fn append_managed_menu(menu: HMENU, view: &crate::managed::Menu, available: bool) {
+fn append_managed_menu(
+    menu: HMENU,
+    view: &crate::managed::Menu,
+    available: bool,
+    warm: &crate::storage::WarmSettings,
+) {
     unsafe {
         append_connection_menu(menu, available && !view.pending);
         if let Some(notice) = view.notice {
@@ -934,6 +978,38 @@ fn append_managed_menu(menu: HMENU, view: &crate::managed::Menu, available: bool
             ) == 0
             {
                 DestroyMenu(sub);
+            }
+        }
+        let selected = warm
+            .account
+            .as_deref()
+            .and_then(|raw| crate::accounts::AccountId::try_from(raw.to_owned()).ok());
+        let has_selected = selected.is_some_and(|id| view.accounts.iter().any(|a| a.id == id));
+        let warm_menu = CreatePopupMenu();
+        if !warm_menu.is_null() {
+            append(
+                warm_menu,
+                WARM_ENABLE,
+                "启用暖会话（仅指定账户）",
+                MF_STRING
+                    | if warm.enabled { MF_CHECKED } else { 0 }
+                    | if !warm.enabled && !has_selected {
+                        MF_GRAYED
+                    } else {
+                        0
+                    },
+            );
+            append(warm_menu, 0, "", MF_SEPARATOR);
+            for (i, account) in view.accounts.iter().enumerate().take(128) {
+                append(
+                    warm_menu,
+                    WARM_ACCOUNT_BASE + i,
+                    &format!("指定：{}", account.name.replace('&', "&&")),
+                    MF_STRING | if selected == Some(account.id) { MF_CHECKED } else { 0 },
+                );
+            }
+            if AppendMenuW(root, MF_POPUP, warm_menu as usize, wide("暖会话").as_ptr()) == 0 {
+                DestroyMenu(warm_menu);
             }
         }
         if AppendMenuW(
@@ -1043,11 +1119,15 @@ unsafe fn save_settings(hwnd: HWND, state: &mut State, next: crate::storage::Set
 unsafe fn menu(hwnd: HWND, pointer: *mut State) {
     unsafe {
         let m = CreatePopupMenu();
+        if let Some(w) = (&*pointer).worker.as_ref() {
+            w.control.note_activity("menu");
+        }
         let monitor = (&*pointer)
             .worker
             .as_ref()
             .and_then(|w| w.control.managed.clone());
-        let managed = monitor
+        // 菜单展示与命令分发共用同一 Menu 快照，避免弹出后账户集合变化导致下标错配。
+        let managed_menu = monitor
             .as_ref()
             .map_or_else(crate::managed::Menu::default, |m| m.menu());
         {
@@ -1065,7 +1145,7 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
             append(m, 0, "", MF_SEPARATOR);
             append(m, REFRESH, "立即刷新", MF_STRING);
             append(m, DETAILS, "额度详情", MF_STRING);
-            append_managed_menu(m, &managed, monitor.is_some());
+            append_managed_menu(m, &managed_menu, monitor.is_some(), &state.settings.warm_session);
             if monitor.is_none() {
                 // 存储不可用时账户管理必然灰化：说明原因，避免兜底菜单看起来是死路。
                 append(m, 0, "账户存储不可用，无法管理账户", MF_STRING | MF_GRAYED);
@@ -1270,6 +1350,41 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
                     crate::account_ui::open(hwnd, monitor);
                 }
             }
+            WARM_ENABLE => {
+                let mut next = state.settings.clone();
+                let selected = next
+                    .warm_session
+                    .account
+                    .as_deref()
+                    .and_then(|raw| crate::accounts::AccountId::try_from(raw.to_owned()).ok());
+                let has_selected =
+                    selected.is_some_and(|id| managed_menu.accounts.iter().any(|a| a.id == id));
+                if next.warm_session.enabled || has_selected {
+                    next.warm_session.enabled = !next.warm_session.enabled;
+                    if save_settings(hwnd, state, next) {
+                        if let Some(w) = &state.worker {
+                            w.control.settings_changed();
+                        }
+                        let _ = update(hwnd, state);
+                    }
+                }
+            }
+            WARM_ACCOUNT_BASE..=WARM_ACCOUNT_END => {
+                let index = selected - WARM_ACCOUNT_BASE;
+                if let Some(account) = managed_menu.accounts.get(index) {
+                    let id = account.id.hex();
+                    if state.settings.warm_session.account.as_deref() != Some(id.as_str()) {
+                        let mut next = state.settings.clone();
+                        next.warm_session.account = Some(id);
+                        if save_settings(hwnd, state, next) {
+                            if let Some(w) = &state.worker {
+                                w.control.settings_changed();
+                            }
+                            let _ = update(hwnd, state);
+                        }
+                    }
+                }
+            }
             CONNECT_CODEX | CANCEL_CONNECTION | ACCOUNT_ACTION_BASE.. => {
                 use crate::managed::Change;
                 if let Some(monitor) = monitor {
@@ -1281,7 +1396,7 @@ unsafe fn menu(hwnd: HWND, pointer: *mut State) {
                         }
                         _ => {
                             let offset = selected - ACCOUNT_ACTION_BASE;
-                            let Some(account) = managed.accounts.get(offset / 3) else {
+                            let Some(account) = managed_menu.accounts.get(offset / 3) else {
                                 return;
                             };
                             match offset % 3 {
@@ -1545,6 +1660,9 @@ unsafe extern "system" fn procedure(
             crate::taskbar::HOVER => {
                 let now = codex::now();
                 if wparam == 1 {
+                    if let Some(w) = &state.worker {
+                        w.control.note_activity("hover");
+                    }
                     let data = taskbar_data(&state.views, &state.settings, now);
                     let accounts = taskbar_accounts(monitor_of(state).as_ref());
                     let text = if data.is_empty() && accounts.is_empty() {
@@ -1571,11 +1689,7 @@ unsafe extern "system" fn procedure(
             CALLBACK => {
                 match (lparam as u32) & 0xffff {
                     WM_CONTEXTMENU | WM_RBUTTONUP => menu(hwnd, p),
-                    NIN_SELECT | NIN_KEYSELECT => {
-                        if let Some(w) = &state.worker {
-                            w.control.refresh();
-                        }
-                    }
+                    NIN_SELECT | NIN_KEYSELECT => refresh_now(state, "tray"),
                     _ => {}
                 }
                 0
@@ -1590,6 +1704,9 @@ unsafe extern "system" fn procedure(
                     taskbar_sync(hwnd, state);
                     let _ = update(hwnd, state);
                 } else if wparam == 6 {
+                    if let Some(taskbar) = &mut state.taskbar {
+                        taskbar.hover_tick();
+                    }
                     // 看门狗：两种失效在这里都看不出来——被任务栏压到下层（画面被任务栏盖住）
                     // 与分层表面被 DWM 丢弃（窗口正常但整块透明），且都不一定伴随可订阅事件。
                     let reason = match state.taskbar.as_mut() {
@@ -1620,6 +1737,7 @@ unsafe extern "system" fn procedure(
                 if (wparam == 18 || wparam == 7)
                     && let Some(w) = &state.worker
                 {
+                    w.control.interrupt();
                     w.control.refresh();
                 }
                 1
@@ -2245,6 +2363,43 @@ mod tests {
         // 空文本与短文本原样保留，不额外补位。
         assert!(bounded_utf16("", 64).is_empty());
         assert_eq!(bounded_utf16("abc", 64), vec![b'a' as u16, b'b' as u16, b'c' as u16]);
+    }
+
+    #[test]
+    fn notice_timer_failure_clears_icon_but_preserves_sent_result() {
+        let icon = std::cell::Cell::new(true);
+        let sent = finish_notice(true, || false, || icon.set(false));
+        assert!(sent, "已发送的通知仍须去重，不能因清理失败重复发送");
+        assert!(!icon.get(), "撤销定时器创建失败时必须立即清除临时图标");
+    }
+
+    #[test]
+    fn notice_send_failure_clears_icon_without_starting_timer() {
+        let icon = std::cell::Cell::new(true);
+        let sent = finish_notice(
+            false,
+            || panic!("发送失败不应启动定时器"),
+            || icon.set(false),
+        );
+        assert!(!sent, "发送失败不能置位去重，下一轮应可重试");
+        assert!(!icon.get());
+    }
+
+    #[test]
+    fn notice_success_keeps_icon_until_scheduled_cleanup() {
+        let icon = std::cell::Cell::new(true);
+        let timer_started = std::cell::Cell::new(false);
+        let sent = finish_notice(
+            true,
+            || {
+                timer_started.set(true);
+                true
+            },
+            || icon.set(false),
+        );
+        assert!(sent);
+        assert!(timer_started.get());
+        assert!(icon.get(), "定时器成功时暂时保留图标，不能立即撤销气泡");
     }
 
     #[test]

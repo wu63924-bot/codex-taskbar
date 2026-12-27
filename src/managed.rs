@@ -2,11 +2,11 @@
 use crate::{
     accounts::{
         AccountBook, AccountConfig, AccountId, AccountRuntime, AccountStore, Icon, Presentation,
-        QueryTicket,
+        QueryTicket, Stamp,
     },
     codex::{
         self,
-        managed::{self, Sample},
+        managed::{self, Sample, WarmSession},
     },
     diagnostics,
     provider::{ErrorKind, FetchCtx, ProviderError, QuotaSnapshot},
@@ -30,6 +30,10 @@ use windows_sys::Win32::{
 };
 
 const PERIOD: Duration = Duration::from_secs(60);
+const PERIOD_ACTIVE: Duration = Duration::from_secs(30);
+const ACTIVITY_WINDOW: Duration = Duration::from_secs(60);
+const WARM_IDLE: Duration = Duration::from_secs(120);
+const WARM_MAX_AGE: Duration = Duration::from_secs(30 * 60);
 const LOGIN_WINDOW: Duration = Duration::from_secs(300);
 const STORAGE_ERROR: &str = "无法保存托管账户设置";
 
@@ -115,6 +119,46 @@ impl Schedule {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WarmTarget {
+    account: AccountId,
+    home: AccountId,
+    stamp: Stamp,
+    epoch: u64,
+}
+impl WarmTarget {
+    fn retire_reason(
+        self,
+        current: Option<Self>,
+        age: Duration,
+        idle: Duration,
+    ) -> Option<&'static str> {
+        let Some(current) = current else {
+            return Some("stamp");
+        };
+        if current != self {
+            return Some("stamp");
+        }
+        if age >= WARM_MAX_AGE {
+            return Some("max_age");
+        }
+        if idle >= WARM_IDLE {
+            return Some("idle");
+        }
+        None
+    }
+}
+/// 仅由托管 worker 持有；同一时刻最多一个已初始化 CLI 会话。
+#[derive(Default)]
+pub struct WarmSlot {
+    current: Option<(WarmTarget, WarmSession)>,
+}
+impl WarmSlot {
+    pub fn deadline(&self) -> Option<Instant> {
+        let (_, session) = self.current.as_ref()?;
+        Some((session.last_used() + WARM_IDLE).min(session.opened_at() + WARM_MAX_AGE))
+    }
+}
 struct State {
     book: AccountBook,
     runtime: AccountRuntime,
@@ -124,6 +168,10 @@ struct State {
     query: Option<(AccountId, Arc<Cancel>)>,
     notice: Option<&'static str>,
     closed: bool,
+    warm_enabled: bool,
+    warm_account: Option<AccountId>,
+    auth_epoch: u64,
+    last_activity: Option<Instant>,
 }
 impl State {
     fn new(book: AccountBook, now: Instant) -> Self {
@@ -142,7 +190,46 @@ impl State {
             query: None,
             notice: None,
             closed: false,
+            warm_enabled: false,
+            warm_account: None,
+            auth_epoch: 0,
+            last_activity: None,
         }
+    }
+    fn warm_target(&self) -> Option<WarmTarget> {
+        if !self.warm_enabled || self.closed || self.attempt.is_some() {
+            return None;
+        }
+        let account = self.warm_account?;
+        let config = self.book.get(account)?;
+        let home = config.managed_home()?;
+        if !config.monitoring() {
+            return None;
+        }
+        let row = self.schedules.get(&account)?;
+        if row.auth_lost {
+            return None;
+        }
+        Some(WarmTarget {
+            account,
+            home,
+            stamp: config.stamp(),
+            epoch: self.auth_epoch,
+        })
+    }
+    fn warm_selected(&self, id: AccountId) -> bool {
+        self.warm_enabled
+            && self.attempt.is_none()
+            && self.warm_account == Some(id)
+            && self.book.get(id).is_some_and(|a| a.monitoring())
+            && self
+                .schedules
+                .get(&id)
+                .is_some_and(|row| !row.auth_lost)
+    }
+    fn is_active(&self, now: Instant) -> bool {
+        self.last_activity
+            .is_some_and(|last| now.saturating_duration_since(last) < ACTIVITY_WINDOW)
     }
     fn next_account(&self, now: Instant) -> Option<(AccountId, AccountId)> {
         let accounts = self.book.accounts();
@@ -177,6 +264,7 @@ impl State {
         home: AccountId,
         ticket: QueryTicket,
         sample: Sample,
+        period: Duration,
     ) {
         let now = codex::now();
         if self
@@ -189,7 +277,7 @@ impl State {
             if let Some(s) = self.schedules.get_mut(&id) {
                 *s = Schedule {
                     owner: Some(sample.owner),
-                    ..Schedule::new(Instant::now() + PERIOD)
+                    ..Schedule::new(Instant::now() + period)
                 };
             }
         } else if let Some(s) = self.schedules.get_mut(&id) {
@@ -242,6 +330,10 @@ pub struct Monitor {
     homes: PathBuf,
     wake: Arc<Signal>,
     state: Mutex<State>,
+    lifecycle_stop: Arc<AtomicBool>,
+    interrupt: AtomicBool,
+    #[cfg(test)]
+    test_cli: Mutex<Option<PathBuf>>,
 }
 #[derive(Clone, Copy)]
 pub enum Change {
@@ -263,7 +355,74 @@ impl Monitor {
             homes,
             wake,
             state: Mutex::new(State::new(book, Instant::now())),
+            lifecycle_stop: Arc::new(AtomicBool::new(false)),
+            interrupt: AtomicBool::new(false),
+            #[cfg(test)]
+            test_cli: Mutex::new(None),
         }))
+    }
+    pub fn configure(&self, enabled: bool, account: Option<AccountId>) {
+        let mut s = self.state.lock().unwrap();
+        s.warm_enabled = enabled;
+        s.warm_account = account;
+    }
+    fn invalidate_auth_binding(&self, state: &mut State) {
+        state.auth_epoch = state.auth_epoch.wrapping_add(1);
+        if let Some((_, active)) = &state.query {
+            active.stop();
+        }
+        self.wake.set();
+    }
+    pub fn warm_target(&self) -> Option<WarmTarget> {
+        self.state.lock().unwrap().warm_target()
+    }
+    /// 指定账户是否仍是当前账户簿中的受管账户；暂停/认证失效不等于指定失效。
+    pub fn warm_designation_known(&self, account: Option<AccountId>) -> bool {
+        account.is_some_and(|id| {
+            self.state
+                .lock()
+                .unwrap()
+                .book
+                .get(id)
+                .is_some_and(|a| a.managed_home().is_some())
+        })
+    }
+    #[cfg(test)]
+    pub fn active(&self, now: Instant) -> bool {
+        self.state.lock().unwrap().is_active(now)
+    }
+    pub fn note_activity(&self, now: Instant) {
+        let mut s = self.state.lock().unwrap();
+        let was_active = s
+            .last_activity
+            .is_some_and(|last| now.saturating_duration_since(last) < ACTIVITY_WINDOW);
+        s.last_activity = Some(now);
+        let mut pulled = false;
+        if !was_active
+            && !s.closed
+            && let Some(target) = s.warm_target()
+            && let Some(row) = s.schedules.get_mut(&target.account)
+            && row.failures == 0
+            && !row.auth_lost
+        {
+            let candidate = now + PERIOD_ACTIVE;
+            if row.due > candidate {
+                row.due = candidate;
+                pulled = true;
+            }
+        }
+        drop(s);
+        if pulled {
+            self.wake.set();
+        }
+    }
+    pub fn interrupt(&self) {
+        self.interrupt.store(true, Ordering::Release);
+        self.wake.set();
+    }
+    #[cfg(test)]
+    fn set_test_cli(&self, path: PathBuf) {
+        *self.test_cli.lock().unwrap() = Some(path);
     }
     pub fn menu(&self) -> Menu {
         let s = self.state.lock().unwrap();
@@ -344,6 +503,7 @@ impl Monitor {
             phase: Phase::Browser,
         });
         state.notice = Some("等待浏览器认证");
+        self.invalidate_auth_binding(&mut state);
         let monitor = self.clone();
         if thread::Builder::new()
             .name("codex-login".into())
@@ -388,6 +548,7 @@ impl Monitor {
         self.wake.set();
     }
     pub fn shutdown(&self) {
+        self.lifecycle_stop.store(true, Ordering::Release);
         let mut s = self.state.lock().unwrap();
         s.closed = true;
         s.cancel_attempt();
@@ -600,17 +761,144 @@ impl Monitor {
         }
     }
     /// 仅采集 worker 调用：每轮一个工作，登录等待不进入此路径。
-    pub fn step(&self) {
+    /// 暖槽由 worker 独占；UI 线程只修改共享状态并取消当前请求。
+    pub fn step(&self, warm: &mut WarmSlot) {
+        if self.interrupt.swap(false, Ordering::AcqRel) && warm.current.take().is_some() {
+            log_warm("warm_session_retired reason=resume");
+        }
+        self.reconcile(warm, Instant::now());
         match self.take_work() {
             Some(Work::Verify(home, cancel)) => {
-                let result = managed::sample(&self.homes.join(home.hex()), &cancel.ctx());
+                let result = self.sample_home(home, &cancel);
                 self.finish_attempt(home, result);
             }
             Some(Work::Query(id, home, ticket, cancel)) => {
-                let result = managed::sample(&self.homes.join(home.hex()), &cancel.ctx());
-                self.finish_query(id, home, ticket, &cancel, result);
+                let result = if let Some(target) = self
+                    .warm_target()
+                    .filter(|target| target.account == id)
+                {
+                    self.warm_query(warm, target, home, &cancel)
+                } else {
+                    if warm
+                        .current
+                        .as_ref()
+                        .is_some_and(|(target, _)| target.account == id)
+                    {
+                        warm.current.take();
+                        log_warm("warm_session_retired reason=stamp");
+                    }
+                    self.sample_home(home, &cancel)
+                };
+                self.finish_query_after(id, home, ticket, &cancel, result);
             }
             None => {}
+        }
+    }
+    fn reconcile(&self, warm: &mut WarmSlot, now: Instant) {
+        let enabled = self.state.lock().unwrap().warm_enabled;
+        let target = self.warm_target();
+        let reason = {
+            let Some((current, session)) = warm.current.as_ref() else {
+                return;
+            };
+            if !enabled {
+                Some("disabled")
+            } else {
+                current.retire_reason(
+                    target,
+                    now.saturating_duration_since(session.opened_at()),
+                    now.saturating_duration_since(session.last_used()),
+                )
+            }
+        };
+        if let Some(reason) = reason {
+            warm.current.take();
+            log_warm(&format!("warm_session_retired reason={reason}"));
+        }
+    }
+    fn sample_home(&self, home: AccountId, cancel: &Cancel) -> Result<Sample, ProviderError> {
+        let path = self.homes.join(home.hex());
+        #[cfg(test)]
+        {
+            let executable = self.test_cli.lock().unwrap().clone();
+            if let Some(executable) = executable {
+                return managed::sample_at(&path, &cancel.ctx(), &executable);
+            }
+        }
+        managed::sample(&path, &cancel.ctx())
+    }
+    fn open_warm(&self, path: &Path, init_cancel: &Cancel) -> Result<WarmSession, ProviderError> {
+        let lifetime = FetchCtx {
+            wake: Some(self.wake.raw()),
+            stop: self.lifecycle_stop.clone(),
+        };
+        let init = init_cancel.ctx();
+        #[cfg(test)]
+        {
+            let executable = self.test_cli.lock().unwrap().clone();
+            if let Some(executable) = executable {
+                return WarmSession::open_with(path, &lifetime, &init, &executable);
+            }
+        }
+        WarmSession::open(path, &lifetime, &init)
+    }
+    fn warm_query(
+        &self,
+        warm: &mut WarmSlot,
+        target: WarmTarget,
+        home: AccountId,
+        cancel: &Cancel,
+    ) -> Result<Sample, ProviderError> {
+        if let Some((current, _)) = warm.current.as_ref()
+            && *current != target
+        {
+            warm.current.take();
+            log_warm("warm_session_retired reason=stamp");
+        }
+        let path = self.homes.join(home.hex());
+        if !managed::auth_marker_observable(&path) {
+            if warm.current.take().is_some() {
+                log_warm("warm_session_retired reason=auth_marker");
+            }
+            return self.sample_home(home, cancel);
+        }
+        if warm.current.is_none() {
+            let session = self.open_warm(&path, cancel)?;
+            warm.current = Some((target, session));
+            log_warm("warm_session_opened");
+        }
+        let context = cancel.ctx();
+        let result = match warm.current.as_mut() {
+            Some((_, session)) => session.query(&context),
+            None => {
+                return Err(ProviderError::from_message(
+                    ErrorKind::Internal,
+                    "暖会话不可用",
+                ));
+            }
+        };
+        match result {
+            Ok(sample) => Ok(sample),
+            Err(error) if cancel.stopped() => {
+                warm.current.take();
+                log_warm("warm_session_retired reason=error");
+                Err(error)
+            }
+            Err(error) if error.kind == ErrorKind::Auth => {
+                warm.current.take();
+                log_warm("warm_session_retired reason=auth_retry");
+                log_warm("warm_auth_cold_retry");
+                let cold = self.sample_home(home, cancel);
+                if cold.is_err() {
+                    log_warm("warm_auth_cold_retry_failed");
+                }
+                cold
+            }
+            Err(error) => {
+                warm.current.take();
+                log_warm("warm_session_retired reason=error");
+                Err(error)
+            }
         }
     }
     fn finish_attempt(&self, home: AccountId, result: Result<Sample, ProviderError>) {
@@ -648,11 +936,22 @@ impl Monitor {
         );
         let State { runtime, book, .. } = &mut *s;
         if let Some(ticket) = runtime.begin(book, id) {
-            s.accept(&self.store, id, home, ticket, sample);
+            s.accept(&self.store, id, home, ticket, sample, PERIOD);
         }
         s.notice = Some("账户已连接");
     }
+    #[cfg(test)]
     fn finish_query(
+        &self,
+        id: AccountId,
+        home: AccountId,
+        ticket: QueryTicket,
+        cancel: &Cancel,
+        result: Result<Sample, ProviderError>,
+    ) {
+        self.finish_query_after(id, home, ticket, cancel, result);
+    }
+    fn finish_query_after(
         &self,
         id: AccountId,
         home: AccountId,
@@ -672,6 +971,11 @@ impl Monitor {
             }
             return;
         }
+        let period = if s.is_active(Instant::now()) && State::warm_selected(&s, id) {
+            PERIOD_ACTIVE
+        } else {
+            PERIOD
+        };
         let State {
             runtime,
             book,
@@ -683,7 +987,7 @@ impl Monitor {
         };
         match result {
             Ok(sample) if row.owner.is_none_or(|owner| owner == sample.owner) => {
-                s.accept(&self.store, id, home, ticket, sample)
+                s.accept(&self.store, id, home, ticket, sample, period)
             }
             result => {
                 let error = result.err();
@@ -706,6 +1010,13 @@ impl Monitor {
             }
         }
     }
+}
+
+fn log_warm(event: &str) {
+    #[cfg(not(test))]
+    storage::log(event);
+    #[cfg(test)]
+    let _ = event;
 }
 
 fn open_browser(url: &str) -> bool {

@@ -757,6 +757,64 @@ fn covers(window: &RECT, monitor: &RECT) -> bool {
         && window.bottom >= monitor.bottom
 }
 
+/// 鼠标坐标是否位于浮层在任务栏上的命中矩形内（右/下边界按 Win32 习惯排除）。
+fn hover_contains(rect: &RECT, x: i32, y: i32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+/// 隐藏浮层后由宿主 100ms 看门狗驱动的悬停状态机。
+#[derive(Default)]
+struct HoverState {
+    point: Option<(i32, i32)>,
+    since: Option<Instant>,
+    notified: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoverSignal {
+    None,
+    Show,
+    Hide,
+}
+
+impl HoverState {
+    fn reset(&mut self) {
+        self.point = None;
+        self.since = None;
+        self.notified = false;
+    }
+
+    fn update(&mut self, point: Option<(i32, i32)>, now: Instant) -> HoverSignal {
+        let Some(point) = point else {
+            let was = self.notified;
+            self.reset();
+            return if was {
+                HoverSignal::Hide
+            } else {
+                HoverSignal::None
+            };
+        };
+        if self.point != Some(point) {
+            let was = self.notified;
+            self.point = Some(point);
+            if !was {
+                self.since = Some(now);
+            }
+            return HoverSignal::None;
+        }
+        let start = *self.since.get_or_insert(now);
+        if !self.notified
+            && now.duration_since(start) >= Duration::from_millis(TIP_DELAY_MS as u64)
+        {
+            self.notified = true;
+            HoverSignal::Show
+        } else {
+            HoverSignal::None
+        }
+    }
+}
+
+
 /// 任务栏位置与可用空白带内的目标矩形。
 fn place(geometry: &Geometry, width: i32, height: i32, settings: &TaskbarSettings) -> Option<RECT> {
     let (left, right) = geometry.band;
@@ -1446,6 +1504,8 @@ pub struct Taskbar {
     hwnd: HWND,
     /// 自绘悬停提示窗口。
     tip: HWND,
+    /// 宿主窗口：隐藏浮层时由它渲染悬停提示。
+    owner: HWND,
     signature: u64,
     visible: bool,
     /// 连续隐藏次数：只在状态首次变化时记录日志，避免刷屏。
@@ -1456,6 +1516,11 @@ pub struct Taskbar {
     painted_at: Option<Instant>,
     /// 上次实测的内容宽度（不含左右留白）：下一轮据此从足够宽开始，避免闪一帧裁切。
     measured: Option<i32>,
+    /// 隐藏浮层时的命中与提示锚点矩形。
+    anchor: Option<RECT>,
+    /// 全屏等抑制期间：浮层窗口隐藏，只保留悬停提示路径。
+    suppressed: bool,
+    hover: HoverState,
 }
 
 impl Taskbar {
@@ -1523,12 +1588,16 @@ impl Taskbar {
             Some(Self {
                 hwnd,
                 tip,
+                owner,
                 signature: 0,
                 visible: false,
                 hidden_streak: 0,
                 geometry_streak: 0,
                 painted_at: None,
                 measured: None,
+                anchor: None,
+                suppressed: false,
+                hover: HoverState::default(),
             })
         }
     }
@@ -1594,6 +1663,78 @@ impl Taskbar {
     }
 
 
+    /// 是否处于“只隐藏浮层、保留悬停详情”的抑制态。
+    pub fn is_suppressed(&self) -> bool {
+        self.suppressed
+    }
+
+    /// 全屏等抑制生效：隐藏浮层和提示，但保留窗口、布局锚点与提示路径。
+    pub fn suppress(&mut self) {
+        if self.suppressed {
+            return;
+        }
+        unsafe {
+            if !self.hwnd.is_null() {
+                KillTimer(self.hwnd, TIP_TIMER);
+                ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+        self.visible = false;
+        self.suppressed = true;
+        self.signature = 0;
+        self.painted_at = None;
+        self.hover.reset();
+        self.hide_tip();
+    }
+
+    /// 隐藏浮层期间由宿主看门狗驱动：指针停在隐藏浮层的原额度区域即可提示。
+    pub fn hover_tick(&mut self) {
+        if !self.suppressed {
+            return;
+        }
+        let Some(anchor) = self.anchor else {
+            if self.hover.update(None, Instant::now()) == HoverSignal::Hide {
+                self.hide_tip();
+            }
+            return;
+        };
+        unsafe {
+            let mut cursor = POINT { x: 0, y: 0 };
+            // 全屏应用会盖住任务栏，WindowFromPoint 往往命中全屏窗而非任务栏；
+            // 悬停只按隐藏浮层的原额度区域判定，不要求任务栏此时可命中。
+            let inside = GetCursorPos(&mut cursor) != 0
+                && hover_contains(&anchor, cursor.x, cursor.y);
+            let point = inside.then_some((cursor.x, cursor.y));
+            match self.hover.update(point, Instant::now()) {
+                HoverSignal::Show => {
+                    if !self.owner.is_null() {
+                        PostMessageW(self.owner, HOVER, 1, 0);
+                    }
+                }
+                HoverSignal::Hide => self.hide_tip(),
+                HoverSignal::None => {}
+            }
+        }
+    }
+
+    /// 更新命中矩形；抑制态位置变化时立即收起旧提示并重新计时。
+    fn set_anchor(&mut self, next: Option<RECT>) {
+        let same = match (self.anchor, next) {
+            (Some(a), Some(b)) => {
+                a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.anchor = next;
+            if self.suppressed {
+                self.hover.reset();
+                self.hide_tip();
+            }
+        }
+    }
+
     /// 依据当前额度与设置刷新浮层。任何失败都退化为隐藏。
     pub fn sync(
         &mut self,
@@ -1602,16 +1743,55 @@ impl Taskbar {
         settings: &TaskbarSettings,
         locked_x: &mut Option<i32>,
     ) {
+        if self.suppressed {
+            self.suppressed = false;
+            self.visible = false;
+            self.signature = 0;
+            self.painted_at = None;
+            self.hover.reset();
+            self.hide_tip();
+        }
+        self.layout(data, accounts, settings, locked_x, true);
+    }
+
+    /// 隐藏浮层时只计算命中与提示锚点，不绘制、不显示窗口。
+    pub fn layout_hidden(
+        &mut self,
+        data: &[PlatformData],
+        accounts: &[AccountData],
+        settings: &TaskbarSettings,
+        locked_x: &mut Option<i32>,
+    ) {
+        if !self.suppressed {
+            return;
+        }
+        self.layout(data, accounts, settings, locked_x, false);
+    }
+
+    fn layout(
+        &mut self,
+        data: &[PlatformData],
+        accounts: &[AccountData],
+        settings: &TaskbarSettings,
+        locked_x: &mut Option<i32>,
+        render: bool,
+    ) {
         if data.is_empty() && accounts.is_empty() {
-            self.hide_with("nodata");
+            if render {
+                self.hide_with("nodata");
+            } else {
+                self.set_anchor(None);
+            }
             return;
         }
         unsafe {
             let Some(geometry) = geometry() else {
                 self.geometry_streak = self.geometry_streak.saturating_add(1);
                 // 任务栏布局短暂变化（展开托盘面板、Explorer 重排）时先保持原样，连续两轮失败才隐藏。
-                if self.geometry_streak >= GEOMETRY_STREAK {
+                if render && self.geometry_streak >= GEOMETRY_STREAK {
                     self.hide_with("geometry");
+                } else if !render {
+                    self.set_anchor(None);
                 }
                 return;
             };
@@ -1647,12 +1827,13 @@ impl Taskbar {
             }
             // 平台块被全部隐藏且账户块放不下时没有可画内容：隐藏浮层，避免留下纯背景空矩形。
             if cells.is_empty() {
-                self.hide_with("nodata");
+                if render {
+                    self.hide_with("nodata");
+                } else {
+                    self.set_anchor(None);
+                }
                 return;
             }
-            let light = system_light_theme();
-            let palette = palette(light, settings);
-            let alpha = settings.alpha();
             let font = font_px(settings);
             let mut height = scale(font * 3 / 2 + 4, dpi)
                 .min(geometry.taskbar.bottom - geometry.taskbar.top)
@@ -1672,6 +1853,18 @@ impl Taskbar {
                 + 2 * scale(PAD_X, dpi);
             let previous = self.measured.unwrap_or(0) + 2 * scale(PAD_X, dpi);
             let mut width = estimate.max(previous).max(scale(MIN_WIDTH, dpi));
+            if !render {
+                // 隐藏态只借用当前基准位置估算锚点，不回写首次锁定位置，避免退出全屏后偏移。
+                let mut local = *locked_x;
+                match placement(&geometry, width, height, settings, &mut local) {
+                    Some(rect) => self.set_anchor(Some(rect)),
+                    None => self.set_anchor(None),
+                }
+                return;
+            }
+            let light = system_light_theme();
+            let palette = palette(light, settings);
+            let alpha = settings.alpha();
             // 每轮只做一次自检：确认上一帧在屏幕上真的有内容。
             let mut audited = false;
             for _ in 0..3 {
@@ -1679,6 +1872,7 @@ impl Taskbar {
                     self.hide_with("place");
                     return;
                 };
+                self.set_anchor(Some(rect));
                 let mut hasher = DefaultHasher::new();
                 cells.hash(&mut hasher);
                 (rect.left, rect.top, rect.right, rect.bottom).hash(&mut hasher);
@@ -1748,16 +1942,26 @@ impl Taskbar {
     }
 
 
-    /// 显示自绘悬停提示；浮层不可见时不显示。
+    /// 显示自绘悬停提示；普通态要求浮层可见，抑制态要求悬停状态机已通知。
     pub fn show_tip(&mut self, text: &str, settings: &TaskbarSettings) {
         unsafe {
-            if self.tip.is_null() || !self.visible || text.is_empty() {
+            if self.tip.is_null() || text.is_empty() {
                 return;
             }
-            let mut anchor: RECT = zeroed();
-            if GetWindowRect(self.hwnd, &mut anchor) == 0 {
+            let anchor = if self.visible {
+                let mut rect: RECT = zeroed();
+                if GetWindowRect(self.hwnd, &mut rect) == 0 {
+                    return;
+                }
+                rect
+            } else if self.suppressed && self.hover.notified {
+                match self.anchor {
+                    Some(anchor) => anchor,
+                    None => return,
+                }
+            } else {
                 return;
-            }
+            };
             if paint_tip(self.tip, text, settings, anchor).is_ok() {
                 ShowWindow(self.tip, SW_SHOWNOACTIVATE);
             }
@@ -1789,8 +1993,9 @@ impl Taskbar {
             }
             self.visible = false;
         }
-        // 浮层隐藏时一并收起悬停提示，避免提示残留在桌面上。
+        // 浮层隐藏时一并收起悬停提示并清空命中锚点，避免提示残留在桌面上。
         self.hide_tip();
+        self.set_anchor(None);
         self.signature = 0;
         self.painted_at = None;
     }
@@ -1808,6 +2013,9 @@ impl Taskbar {
             }
         }
         self.visible = false;
+        self.suppressed = false;
+        self.anchor = None;
+        self.hover.reset();
     }
 }
 
@@ -2115,18 +2323,193 @@ mod tests {
         assert_eq!(overflow.left, 1000);
     }
 
+    fn hover_rect() -> RECT {
+        RECT {
+            left: 100,
+            top: 1000,
+            right: 300,
+            bottom: 1032,
+        }
+    }
+
+    fn hover_delay() -> Duration {
+        Duration::from_millis(TIP_DELAY_MS as u64)
+    }
+
+    #[test]
+    fn hover_hit_test_uses_half_open_rect() {
+        let rect = hover_rect();
+        assert!(hover_contains(&rect, 100, 1000));
+        assert!(hover_contains(&rect, 299, 1031));
+        assert!(!hover_contains(&rect, 99, 1000));
+        assert!(!hover_contains(&rect, 100, 999));
+        assert!(!hover_contains(&rect, 300, 1000));
+        assert!(!hover_contains(&rect, 100, 1032));
+    }
+
+    #[test]
+    fn suppressed_hover_waits_delay_and_notifies_once() {
+        let mut hover = HoverState::default();
+        let t0 = Instant::now();
+        let delay = hover_delay();
+        assert_eq!(hover.update(Some((10, 10)), t0), HoverSignal::None);
+        assert_eq!(
+            hover.update(Some((10, 10)), t0 + delay - Duration::from_millis(1)),
+            HoverSignal::None
+        );
+        assert_eq!(
+            hover.update(Some((10, 10)), t0 + delay),
+            HoverSignal::Show
+        );
+        assert_eq!(
+            hover.update(Some((10, 10)), t0 + delay + Duration::from_millis(500)),
+            HoverSignal::None
+        );
+    }
+
+    #[test]
+    fn suppressed_hover_movement_restarts_delay() {
+        let mut hover = HoverState::default();
+        let t0 = Instant::now();
+        let delay = hover_delay();
+        let half = Duration::from_millis(300);
+        assert_eq!(hover.update(Some((10, 10)), t0), HoverSignal::None);
+        assert_eq!(hover.update(Some((11, 10)), t0 + half), HoverSignal::None);
+        assert_eq!(
+            hover.update(Some((11, 10)), t0 + delay - Duration::from_millis(1)),
+            HoverSignal::None
+        );
+        assert_eq!(
+            hover.update(Some((11, 10)), t0 + half + delay),
+            HoverSignal::Show
+        );
+    }
+
+    #[test]
+    fn suppressed_hover_leave_hides_and_reentry_restarts() {
+        let mut hover = HoverState::default();
+        let t0 = Instant::now();
+        let delay = hover_delay();
+        assert_eq!(hover.update(Some((10, 10)), t0), HoverSignal::None);
+        assert_eq!(
+            hover.update(None, t0 + Duration::from_millis(100)),
+            HoverSignal::None
+        );
+        assert_eq!(
+            hover.update(Some((10, 10)), t0 + Duration::from_millis(200)),
+            HoverSignal::None
+        );
+        let shown = t0 + Duration::from_millis(200) + delay;
+        assert_eq!(hover.update(Some((10, 10)), shown), HoverSignal::Show);
+        assert_eq!(
+            hover.update(None, shown + Duration::from_millis(50)),
+            HoverSignal::Hide
+        );
+        assert_eq!(
+            hover.update(None, shown + Duration::from_millis(100)),
+            HoverSignal::None
+        );
+        let reenter = shown + Duration::from_millis(200);
+        assert_eq!(hover.update(Some((10, 10)), reenter), HoverSignal::None);
+        assert_eq!(
+            hover.update(Some((10, 10)), reenter + delay - Duration::from_millis(1)),
+            HoverSignal::None
+        );
+        assert_eq!(
+            hover.update(Some((10, 10)), reenter + delay),
+            HoverSignal::Show
+        );
+    }
+
+    #[test]
+    fn suppress_hides_overlay_but_keeps_hover_anchor() {
+        let anchor = hover_rect();
+        let mut taskbar = Taskbar {
+            hwnd: std::ptr::null_mut(),
+            tip: std::ptr::null_mut(),
+            owner: std::ptr::null_mut(),
+            signature: 9,
+            visible: true,
+            hidden_streak: 0,
+            geometry_streak: 0,
+            painted_at: Some(Instant::now()),
+            measured: Some(80),
+            anchor: Some(anchor),
+            suppressed: false,
+            hover: HoverState::default(),
+        };
+        taskbar.suppress();
+        assert!(taskbar.is_suppressed());
+        assert!(!taskbar.visible);
+        assert_eq!(taskbar.signature, 0);
+        assert!(taskbar.painted_at.is_none());
+        let kept = taskbar.anchor.expect("隐藏浮层时必须保留提示锚点");
+        assert_eq!(
+            (kept.left, kept.top, kept.right, kept.bottom),
+            (anchor.left, anchor.top, anchor.right, anchor.bottom)
+        );
+    }
+
+    #[test]
+    fn anchor_change_only_resets_hover_while_suppressed() {
+        let anchor = hover_rect();
+        let mut taskbar = Taskbar {
+            hwnd: std::ptr::null_mut(),
+            tip: std::ptr::null_mut(),
+            owner: std::ptr::null_mut(),
+            signature: 0,
+            visible: true,
+            hidden_streak: 0,
+            geometry_streak: 0,
+            painted_at: None,
+            measured: None,
+            anchor: Some(anchor),
+            suppressed: false,
+            hover: HoverState {
+                point: Some((10, 10)),
+                since: Some(Instant::now()),
+                notified: true,
+            },
+        };
+        let moved = RECT {
+            left: 110,
+            ..anchor
+        };
+        taskbar.set_anchor(Some(moved));
+        assert_eq!(taskbar.anchor.unwrap().left, 110);
+        assert!(
+            taskbar.hover.notified,
+            "普通态矩形变化不应收起正在显示的提示"
+        );
+        taskbar.suppressed = true;
+        let moved_again = RECT {
+            left: 120,
+            ..anchor
+        };
+        taskbar.set_anchor(Some(moved_again));
+        assert_eq!(taskbar.anchor.unwrap().left, 120);
+        assert!(
+            !taskbar.hover.notified,
+            "抑制态锚点变化必须重置悬停并收起提示"
+        );
+    }
+
     /// `invalidate` 必须把上一帧时间清空，下一次 `sync` 才会无条件重绘。
     #[test]
     fn invalidate_forces_next_repaint() {
         let mut taskbar = Taskbar {
             hwnd: std::ptr::null_mut(),
             tip: std::ptr::null_mut(),
+            owner: std::ptr::null_mut(),
             signature: 0,
             visible: true,
             hidden_streak: 0,
             geometry_streak: 0,
             painted_at: Some(Instant::now()),
             measured: None,
+            anchor: None,
+            suppressed: false,
+            hover: HoverState::default(),
         };
         taskbar.invalidate();
         assert!(taskbar.painted_at.is_none());
@@ -2138,12 +2521,16 @@ mod tests {
         let mut taskbar = Taskbar {
             hwnd: std::ptr::null_mut(),
             tip: std::ptr::null_mut(),
+            owner: std::ptr::null_mut(),
             signature: 0,
             visible: true,
             hidden_streak: 0,
             geometry_streak: 0,
             painted_at: Some(Instant::now()),
             measured: None,
+            anchor: None,
+            suppressed: false,
+            hover: HoverState::default(),
         };
         assert!(!taskbar.needs_repaint());
         taskbar.painted_at = Some(Instant::now() - Duration::from_millis(500));

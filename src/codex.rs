@@ -1,6 +1,6 @@
 use crate::{
     diagnostics,
-    provider::{ErrorKind, FetchOutput, ProviderError, QuotaSnapshot},
+    provider::{ErrorKind, FetchCtx, FetchOutput, ProviderError, QuotaSnapshot},
     storage, usage,
 };
 use serde_json::{Value, json};
@@ -84,7 +84,7 @@ pub fn discover() -> Option<PathBuf> {
 
 pub struct Server {
     child: Child,
-    job: HANDLE,
+    job: usize,
     input: ChildStdin,
     lines: Receiver<String>,
     readers: Vec<thread::JoinHandle<()>>,
@@ -114,6 +114,42 @@ impl Server {
         stop: Option<Arc<AtomicBool>>,
         home: Option<&std::path::Path>,
         executable: Option<PathBuf>,
+    ) -> Result<Self, ProviderError> {
+        Self::start_executable_with_cancel(wake, stop, home, executable, None)
+    }
+
+    pub(super) fn start_warm(
+        home: &std::path::Path,
+        wake: Option<usize>,
+        stop: Arc<AtomicBool>,
+        init_cancel: Option<&FetchCtx>,
+    ) -> Result<Self, ProviderError> {
+        Self::start_executable_with_cancel(wake, Some(stop), Some(home), None, init_cancel)
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_warm_at(
+        home: &std::path::Path,
+        wake: Option<usize>,
+        stop: Arc<AtomicBool>,
+        init_cancel: Option<&FetchCtx>,
+        executable: &std::path::Path,
+    ) -> Result<Self, ProviderError> {
+        Self::start_executable_with_cancel(
+            wake,
+            Some(stop),
+            Some(home),
+            Some(executable.to_path_buf()),
+            init_cancel,
+        )
+    }
+
+    fn start_executable_with_cancel(
+        wake: Option<usize>,
+        stop: Option<Arc<AtomicBool>>,
+        home: Option<&std::path::Path>,
+        executable: Option<PathBuf>,
+        init_cancel: Option<&FetchCtx>,
     ) -> Result<Self, ProviderError> {
         // 只串行化冷启动和握手；OAuth 等用户时不占用这个锁。
         static INITIALIZING: Mutex<()> = Mutex::new(());
@@ -251,7 +287,7 @@ impl Server {
         });
         let mut server = Self {
             child,
-            job,
+            job: job as usize,
             input,
             lines,
             readers: vec![stdout, stderr],
@@ -262,7 +298,12 @@ impl Server {
             wake,
             stop,
         };
-        server.request("initialize", json!({"clientInfo":{"name":"codex_taskbar","title":"Codex Taskbar","version":env!("CARGO_PKG_VERSION")}}), Duration::from_secs(10))?;
+        server.request_cancellable(
+            "initialize",
+            json!({"clientInfo":{"name":"codex_taskbar","title":"Codex Taskbar","version":env!("CARGO_PKG_VERSION")}}),
+            Duration::from_secs(10),
+            init_cancel,
+        )?;
         server.send(&json!({"method":"initialized","params":{}}))?;
         Ok(server)
     }
@@ -279,6 +320,16 @@ impl Server {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, ProviderError> {
+        self.request_cancellable(method, params, timeout, None)
+    }
+
+    fn request_cancellable(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: Option<&FetchCtx>,
+    ) -> Result<Value, ProviderError> {
         self.next_id += 1;
         let id = self.next_id;
         self.retry_after = None;
@@ -294,7 +345,7 @@ impl Server {
                 if left.is_zero() {
                     return Err(request_timeout());
                 }
-                let line = self.receive(deadline)?;
+                let line = self.receive_cancellable(deadline, cancel)?;
                 let Ok(value) = serde_json::from_str::<Value>(&line) else {
                     malformed = true;
                     continue;
@@ -320,7 +371,7 @@ impl Server {
         });
         // A stop request is not a query failure and must not pollute the log.
         if let Err(error) = &result
-            && !self.stopped()
+            && !self.request_stopped(cancel)
         {
             let stderr = self.stderr_kind.lock().unwrap().unwrap_or("none");
             storage::log(&format!(
@@ -333,8 +384,16 @@ impl Server {
     }
 
     fn receive(&self, deadline: Instant) -> Result<String, ProviderError> {
+        self.receive_cancellable(deadline, None)
+    }
+
+    fn receive_cancellable(
+        &self,
+        deadline: Instant,
+        cancel: Option<&FetchCtx>,
+    ) -> Result<String, ProviderError> {
         loop {
-            if self.stopped() {
+            if self.request_stopped(cancel) {
                 return Err(monitor_stopped());
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -346,13 +405,34 @@ impl Server {
                 Err(mpsc::TryRecvError::Disconnected) => return Err(service_exited()),
                 Err(mpsc::TryRecvError::Empty) => {}
             }
+            let mut handles = [std::ptr::null_mut(); 2];
+            let mut count = 0usize;
             if let Some(event) = self.wake {
+                handles[count] = event as HANDLE;
+                count += 1;
+            }
+            if let Some(event) = cancel.and_then(|c| c.wake) {
+                let handle = event as HANDLE;
+                if !handles[..count].contains(&handle) {
+                    handles[count] = handle;
+                    count += 1;
+                }
+            }
+            if count > 0 {
                 let millis = left.as_millis().saturating_add(1).min(u32::MAX as u128 - 1) as u32;
                 unsafe {
-                    windows_sys::Win32::System::Threading::WaitForSingleObject(
-                        event as HANDLE,
-                        millis,
-                    );
+                    if count == 1 {
+                        windows_sys::Win32::System::Threading::WaitForSingleObject(
+                            handles[0], millis,
+                        );
+                    } else {
+                        windows_sys::Win32::System::Threading::WaitForMultipleObjects(
+                            count as u32,
+                            handles.as_ptr(),
+                            0,
+                            millis,
+                        );
+                    }
                 }
             } else {
                 return self.lines.recv_timeout(left).map_err(|e| match e {
@@ -361,6 +441,10 @@ impl Server {
                 });
             }
         }
+    }
+
+    fn request_stopped(&self, cancel: Option<&FetchCtx>) -> bool {
+        self.stopped() || cancel.is_some_and(|c| c.stop.load(Ordering::Acquire))
     }
 
     fn stopped(&self) -> bool {
@@ -449,7 +533,7 @@ fn response(value: &Value, id: u64) -> Option<Result<Value, ProviderError>> {
 impl Drop for Server {
     fn drop(&mut self) {
         unsafe {
-            CloseHandle(self.job);
+            CloseHandle(self.job as HANDLE);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();

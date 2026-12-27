@@ -14,8 +14,8 @@ Windows 10/11 x64 原生托盘程序，显示 Codex 5h / Weekly 剩余额度，�
 本机 cargo **不在 PATH 中**，命令前必须先加：
 
 ```powershell
-$env:PATH="C:\Users\wy\.cargo\bin;$env:PATH"
-cd "D:\Pi-agent-Projects\多agent状态栏额度"
+$env:PATH="$HOME\.cargo\bin;$env:PATH"
+# 在项目根目录运行
 ```
 
 ## 标准验证流程

@@ -1,3 +1,27 @@
 /target/
 /*-init.exe
 /vs_BuildTools.exe
+
+# Generated previews, samples and local acceptance evidence
+/icon-preview.bmp
+/performance*.csv
+/performance*.json
+/docs/phase2-warm-session/
+*.log
+log.txt
+log.txt.*
+*.pdb
+
+# Local settings, account data and credentials
+.env
+.env.*
+!.env.example
+auth.json
+*.age
+accounts.json
+account-cache/
+cache.json
+cache-opencode.json
+settings.json
+*.pem
+*.key
