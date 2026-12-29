@@ -8,7 +8,7 @@
 
 ![模拟的 Windows 任务栏。示例账户的 5 小时额度剩余 72%，本周剩余 36%，悬停提示列出最后更新时间和两次恢复时间。](docs/assets/hero.png)
 
-<video src="https://github.com/wu63924-bot/codex-taskbar/releases/download/promo-video-20261229/codex-taskbar-promo.mp4" controls width="100%"></video>
+
 
 🎬 [观看 36 秒宣传视频](https://github.com/wu63924-bot/codex-taskbar/releases/tag/promo-video-20261229) · [Watch the 36s promo video](https://github.com/wu63924-bot/codex-taskbar/releases/tag/promo-video-20261229)
 
