@@ -8,6 +8,9 @@
 
 ![模拟的 Windows 任务栏。示例账户的 5 小时额度剩余 72%，本周剩余 36%，悬停提示列出最后更新时间和两次恢复时间。](docs/assets/hero.png)
 
+🎬 [观看 36 秒宣传视频](https://github.com/wu63924-bot/codex-taskbar/releases/tag/promo-video-20261229) · [Watch the 36s promo video](https://github.com/wu63924-bot/codex-taskbar/releases/tag/promo-video-20261229)
+
+
 ¹ [分发文件](VALIDATION.md)为 783,872 字节。12.63 MiB 来自 [Windows 11 同源版本的 10 次短时采样](PERFORMANCE.md)，仅计主进程，不含 Codex CLI 子进程。使用前需安装 **Codex CLI**。图中账户、额度和时间均为虚构示例。
 
 ## 开始长任务前，先看哪一档额度快用完了
