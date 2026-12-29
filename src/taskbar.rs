@@ -49,6 +49,12 @@ const RELIFT_THROTTLE: Duration = Duration::from_millis(200);
 const TIP_CLASS: &str = "CodexTaskbar.QuotaTip";
 const TIP_TIMER: usize = 1;
 const TIP_DELAY_MS: u32 = 600;
+/// 提示窗遮挡检查向上最多扫描的 z 序层数：实测提示曾沉到可见 z 序第 17 位，留出余量。
+const TIP_SCAN_LIMIT: usize = 64;
+/// 提示窗重新置顶的最小间隔，避免被系统反复压住时每 100ms 调用 SetWindowPos。
+const TIP_RELIFT_INTERVAL: Duration = Duration::from_secs(1);
+/// `taskbar_tip_relifted` 日志的最小间隔：外部 topmost 窗口周期性抢回 z 序时避免日志刷屏。
+const TIP_RELIFT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// 连续多少轮几何识别失败才隐藏浮层（每轮 5 秒）。
 const GEOMETRY_STREAK: u32 = 2;
 /// 即使内容未变也强制重绘的间隔：分层窗口表面可能被 DWM 丢弃，丢失后不重绘会永久空白。
@@ -1083,15 +1089,15 @@ fn displayed_blank(rect: &RECT) -> Option<bool> {
     }
 }
 
-/// 浮层正上方第一个可见且与它相交的窗口。
-fn first_above(hwnd: HWND) -> Option<HWND> {
+/// 向上最多检查 `limit` 个 z 序兄弟窗口，返回第一个可见且与 `hwnd` 相交的窗口。
+fn first_above_within(hwnd: HWND, limit: usize) -> Option<HWND> {
     unsafe {
         let mut own: RECT = zeroed();
         if GetWindowRect(hwnd, &mut own) == 0 {
             return None;
         }
         let mut above = GetWindow(hwnd, GW_HWNDPREV);
-        for _ in 0..8 {
+        for _ in 0..limit {
             if above.is_null() {
                 return None;
             }
@@ -1108,6 +1114,44 @@ fn first_above(hwnd: HWND) -> Option<HWND> {
             above = GetWindow(above, GW_HWNDPREV);
         }
         None
+    }
+}
+
+/// 浮层正上方第一个可见且与它相交的窗口。
+fn first_above(hwnd: HWND) -> Option<HWND> {
+    first_above_within(hwnd, 8)
+}
+
+/// 任务栏弹出层、开始菜单等系统 UI 本应盖住提示，不与其争抢 z 序。
+/// 基座任务栏本身不在此列：提示设计上位于任务栏之上，被它压住时需要重新置顶。
+fn system_ui_occluder(class: &str) -> bool {
+    matches!(
+        class,
+        "#32768"
+            | "tooltips_class32"
+            | "Windows.UI.Core.CoreWindow"
+            | "XamlExplorerHostIslandWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "NotifyIconOverflowWindow"
+            | "TaskListThumbnailWnd"
+            | "TaskListOverlayWnd"
+            | "MultitaskingViewFrame"
+            | "ForegroundStaging"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "Shell_LightDismissOverlay"
+            | "DV2ControlHost"
+    )
+}
+
+unsafe fn window_class(hwnd: HWND) -> String {
+    unsafe {
+        let mut buffer = [0u16; 128];
+        let len = GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+        if len <= 0 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&buffer[..(len as usize).min(buffer.len())])
+        }
     }
 }
 
@@ -1499,6 +1543,52 @@ unsafe extern "system" fn procedure(
     }
 }
 
+/// 提示窗遮挡防护状态：节流重新置顶，遮挡边沿才记日志，并对日志单独限频。
+#[derive(Default)]
+struct TipGuard {
+    occluded: bool,
+    relifted_at: Option<Instant>,
+    logged_at: Option<Instant>,
+}
+
+impl TipGuard {
+    fn reset(&mut self) {
+        self.occluded = false;
+        self.relifted_at = None;
+        self.logged_at = None;
+    }
+
+    /// 返回 `Some(is_edge)` 表示本次允许执行重新置顶；`is_edge` 表示刚从无遮挡进入遮挡。
+    fn observe(&mut self, covered: bool, now: Instant) -> Option<bool> {
+        if !covered {
+            self.occluded = false;
+            return None;
+        }
+        if self
+            .relifted_at
+            .is_some_and(|at| now.saturating_duration_since(at) < TIP_RELIFT_INTERVAL)
+        {
+            return None;
+        }
+        self.relifted_at = Some(now);
+        let first = !self.occluded;
+        self.occluded = true;
+        Some(first)
+    }
+
+    /// 仅在实际重新置顶成功且处于遮挡边沿时调用；跨显示周期按固定时间窗限频。
+    fn claim_log(&mut self, now: Instant) -> bool {
+        if self
+            .logged_at
+            .is_some_and(|at| now.saturating_duration_since(at) < TIP_RELIFT_LOG_INTERVAL)
+        {
+            return false;
+        }
+        self.logged_at = Some(now);
+        true
+    }
+}
+
 /// 任务栏浮层句柄；由宿主在 UI 线程持有，随宿主窗口销毁。
 pub struct Taskbar {
     hwnd: HWND,
@@ -1521,6 +1611,7 @@ pub struct Taskbar {
     /// 全屏等抑制期间：浮层窗口隐藏，只保留悬停提示路径。
     suppressed: bool,
     hover: HoverState,
+    tip_guard: TipGuard,
 }
 
 impl Taskbar {
@@ -1598,6 +1689,7 @@ impl Taskbar {
                 anchor: None,
                 suppressed: false,
                 hover: HoverState::default(),
+                tip_guard: TipGuard::default(),
             })
         }
     }
@@ -1963,8 +2055,48 @@ impl Taskbar {
                 return;
             };
             if paint_tip(self.tip, text, settings, anchor).is_ok() {
-                ShowWindow(self.tip, SW_SHOWNOACTIVATE);
+                // 仅创建时带 WS_EX_TOPMOST 仍会随时间沉到普通窗口下面；每次显示都把提示
+                // 重新提到 topmost 组顶。UpdateLayeredWindow 已设定位置与尺寸，这里不改位置；
+                // SWP_NOACTIVATE 保证不抢焦点，提示窗类是 DefWindowProcW，不会触发 RELIFT。
+                SetWindowPos(
+                    self.tip,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
             }
+        }
+    }
+
+    /// 提示窗可见且被普通应用窗口盖住时重新置顶；提示隐藏时只做一次 IsWindowVisible 廉价判断。
+    /// 返回是否需要记录一条边沿日志（重新置顶确实执行且处于遮挡边沿）。
+    pub fn relift_tip_if_covered(&mut self) -> bool {
+        unsafe {
+            if self.tip.is_null() || IsWindowVisible(self.tip) == 0 {
+                self.tip_guard.reset();
+                return false;
+            }
+            let covered = match first_above_within(self.tip, TIP_SCAN_LIMIT) {
+                Some(above) => !system_ui_occluder(&window_class(above)),
+                None => false,
+            };
+            let now = Instant::now();
+            let Some(edge) = self.tip_guard.observe(covered, now) else {
+                return false;
+            };
+            let raised = SetWindowPos(
+                self.tip,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            ) != 0;
+            raised && edge && self.tip_guard.claim_log(now)
         }
     }
 
@@ -1975,6 +2107,7 @@ impl Taskbar {
                 ShowWindow(self.tip, SW_HIDE);
             }
         }
+        self.tip_guard.reset();
     }
 
     /// 隐藏并按需记录一次原因；日志只含固定分类，不含坐标与内容。
@@ -2437,6 +2570,7 @@ mod tests {
             anchor: Some(anchor),
             suppressed: false,
             hover: HoverState::default(),
+            tip_guard: TipGuard::default(),
         };
         taskbar.suppress();
         assert!(taskbar.is_suppressed());
@@ -2470,6 +2604,7 @@ mod tests {
                 since: Some(Instant::now()),
                 notified: true,
             },
+            tip_guard: TipGuard::default(),
         };
         let moved = RECT {
             left: 110,
@@ -2510,6 +2645,7 @@ mod tests {
             anchor: None,
             suppressed: false,
             hover: HoverState::default(),
+            tip_guard: TipGuard::default(),
         };
         taskbar.invalidate();
         assert!(taskbar.painted_at.is_none());
@@ -2531,6 +2667,7 @@ mod tests {
             anchor: None,
             suppressed: false,
             hover: HoverState::default(),
+            tip_guard: TipGuard::default(),
         };
         assert!(!taskbar.needs_repaint());
         taskbar.painted_at = Some(Instant::now() - Duration::from_millis(500));
@@ -2721,6 +2858,68 @@ mod tests {
         assert!(text.contains("5h 剩余 --"));
         assert!(text.contains("原因未知"));
         assert!(!text.contains('%'));
+    }
+
+    #[test]
+    fn system_ui_occluders_are_not_fought() {
+        // 开始菜单/任务栏弹出层/菜单/提示等系统 UI 本应盖住提示，不应触发重新置顶。
+        for class in [
+            "Windows.UI.Core.CoreWindow",
+            "XamlExplorerHostIslandWindow",
+            "TopLevelWindowForOverflowXamlIsland",
+            "NotifyIconOverflowWindow",
+            "TaskListThumbnailWnd",
+            "#32768",
+            "tooltips_class32",
+            "MultitaskingViewFrame",
+        ] {
+            assert!(system_ui_occluder(class), "{class} 应按系统 UI 忽略");
+        }
+        // 普通应用窗口以及基座任务栏（提示设计上位于其上方）应触发重新置顶。
+        for class in [
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "Chrome_WidgetWin_1",
+            "WindowsForms10.Window.8.app.0.141b42a_r6_ad1",
+            "ApplicationFrameWindow",
+            "",
+        ] {
+            assert!(!system_ui_occluder(class), "{class} 不应按系统 UI 忽略");
+        }
+    }
+
+    #[test]
+    fn tip_guard_throttles_relift_and_limits_logs() {
+        let t0 = Instant::now();
+        let mut guard = TipGuard::default();
+        // 未被遮挡不动作；首次遮挡立即置顶并记日志，后续 100ms 一轮不重复调用。
+        assert_eq!(guard.observe(false, t0), None);
+        assert_eq!(guard.observe(true, t0), Some(true));
+        assert!(guard.claim_log(t0));
+        assert_eq!(guard.observe(true, t0 + Duration::from_millis(100)), None);
+        assert_eq!(
+            guard.observe(true, t0 + TIP_RELIFT_INTERVAL - Duration::from_millis(1)),
+            None
+        );
+        // 持续遮挡超过节流间隔允许再次置顶，但不是边沿，不记日志。
+        assert_eq!(guard.observe(true, t0 + TIP_RELIFT_INTERVAL), Some(false));
+        // 遮挡消失后再次遮挡形成边沿，但日志限频时间窗内不再记录。
+        assert_eq!(guard.observe(false, t0 + Duration::from_millis(1500)), None);
+        assert_eq!(guard.observe(true, t0 + Duration::from_millis(2100)), Some(true));
+        assert!(!guard.claim_log(t0 + Duration::from_millis(2100)));
+        // 隐藏提示会复位整个状态，重新显示视为新周期，边沿日志可再次记录。
+        guard.reset();
+        assert_eq!(guard.observe(true, t0 + Duration::from_secs(5)), Some(true));
+        assert!(guard.claim_log(t0 + Duration::from_secs(5)));
+        // 同一显示周期内再次形成遮挡边沿，仍受固定时间窗限频。
+        assert_eq!(guard.observe(false, t0 + Duration::from_millis(5500)), None);
+        assert_eq!(guard.observe(true, t0 + Duration::from_millis(6500)), Some(true));
+        assert!(!guard.claim_log(t0 + Duration::from_millis(6500)));
+        // 超过日志限频时间窗后，同一周期内可以再记录一条。
+        let later = t0 + Duration::from_secs(5) + TIP_RELIFT_LOG_INTERVAL + Duration::from_millis(100);
+        assert_eq!(guard.observe(false, later - Duration::from_millis(100)), None);
+        assert_eq!(guard.observe(true, later), Some(true));
+        assert!(guard.claim_log(later));
     }
 
     /// 纯背景位图；调用方再把"有内容"的列涂掉。

@@ -1722,6 +1722,12 @@ unsafe extern "system" fn procedure(
                         crate::storage::log(reason);
                         taskbar_sync(hwnd, state);
                     }
+                    // 悬停提示可见时才检查遮挡；被普通应用窗口盖住时重新置顶并记录边沿日志。
+                    if let Some(taskbar) = &mut state.taskbar
+                        && taskbar.relift_tip_if_covered()
+                    {
+                        crate::storage::log("taskbar_tip_relifted");
+                    }
                 } else if wparam == NOTICE_ICON_TIMER {
                     // 临时通知图标到时撤销：气泡已显示完，隐藏区不留图标。
                     // 若此时浮层创建失败或没有可显示内容，`update` 会按常驻入口保留它。

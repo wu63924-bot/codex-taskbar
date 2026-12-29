@@ -1,15 +1,41 @@
 # 进度：Codex Taskbar
 
-更新日期：2026-12-27
+更新日期：2026-12-29
+
+## 2026-12-29 GitHub 首页与便携版发布准备
+
+- 已补充 README 的下载、校验、账户接入、操作和已知限制说明。主图 `docs/assets/hero.png` 和演示 `docs/assets/hover.gif` 由程序绘制，以虚构数据模拟深色任务栏与悬停详情。
+- 原分发 EXE 含本机 Cargo 路径，已在独立构建目录映射路径并保留静态 CRT。新 `dist` SHA-256 为 `DD67B7539CC49EFAA900DBFB170A1D9F7044B529E7E62DD3D71552B5AF795698`。未修改程序源码、运行实例或用户设置。下方部署记录中的 `02053A…CAAF` 仍对应当时实测版本。
+- 离线构建与 Clippy 通过，独立注册表测试在沙箱内失败。暂存时 Git 无法创建 .git/index.lock（Permission denied），未提交或推送。完整结果见 [验证记录](VALIDATION.md)。
+- 独立只读审查结论为有条件通过。已按源码校正持续遮挡重试、通知刷新适用范围、CLI 查找路径及专项脚本使用边界。独立注册表测试和 Git 写权限仍待解决。
+- 发布交接以本机留存的公开快照 main（5d39f2c）为对照。增量为两张新素材、src/taskbar.rs、src/tray.rs、README、PROGRESS、PERFORMANCE、VALIDATION 和 dist 下的 EXE、校验和及三份文档副本，共 13 个文件。未在线核对远端。应在允许独立测试键写入的环境通过测试，确认远端基线后合入增量，保留公开分支对 9 个旧采样和预览文件的排除。
+
+## 2026-12-29 悬停提示遮挡看门狗、日志限频与部署
+
+- 需求与实现：复用 `src/tray.rs` 的 100ms `WM_TIMER` 6 分支（`src/tray.rs:1725-1730`），新增 `Taskbar::relift_tip_if_covered()`（`src/taskbar.rs:2076-2101`）。提示隐藏时每周期只做一次 `IsWindowVisible` 并复位防护状态；提示可见时才扫描上方窗口，被普通应用遮挡则 `SetWindowPos(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)` 重新置顶，不新增定时器或线程。
+- 遮挡判定取舍：扫描上限由 8 层提高到 `TIP_SCAN_LIMIT = 64`（`src/taskbar.rs:53`），覆盖此前实测提示沉到可见 z 序第 17 位的情况；`system_ui_occluder()` 白名单忽略任务栏弹出层、开始菜单、tooltip 等系统 UI（`src/taskbar.rs:1125-1144`），`Shell_TrayWnd` 不在白名单仍会触发补偿。重新置顶以 `TIP_RELIFT_INTERVAL = 1s` 节流（`src/taskbar.rs:55`）；持续遮挡时 `TipGuard` 允许在间隔期满后重试，只有从无遮挡转为遮挡时才可能记录日志（`src/taskbar.rs:1546-1590`）。
+- 日志刷屏根因与修复：首版仅在遮挡边沿记日志，实测 QQMusic 的 `TXGuiFoundation` 窗口周期性抢回 topmost，导致遮挡边沿反复出现、每秒成对写入 `activity_noted source=hover` 与 `taskbar_tip_relifted`。新增 `TIP_RELIFT_LOG_INTERVAL = 60s` 与 `TipGuard::claim_log()`，仅在实际置顶成功且处于边沿时记录固定分类 `taskbar_tip_relifted`（不含坐标和内容）；同一提示显示周期内 60 秒时间窗限频，`hide_tip()` 复位周期状态（`src/taskbar.rs:2104-2111`）。
+- 自动化验证：`cargo test --offline` 退出 0（163 通过、0 失败、1 忽略，新增 `system_ui_occluders_are_not_fought` 与 `tip_guard_throttles_relift_and_limits_logs`）；`cargo clippy --offline --all-targets -- -D warnings` 退出 0；`CARGO_TARGET_DIR=target/tip-watchdog-release cargo build --offline --release` 成功，部署产物 783,872 字节、SHA-256 `02053AFACB8883AEBF12DF988FC19AA982BE55BF085536573AECFF79E367CAAF`。GUI z 序由下方实机合成窗验证覆盖。
+- 部署：旧正式/`dist` EXE、文档与校验和备份在 `target\backup-tip-watchdog-20261229`（含中间版 `89a40956…` 与 `974F229B…`）；旧 PID 22976 经宿主窗口消息正常退出（84ms、无残留）。最终 EXE 已同步 `target\release` 与 `dist`，`dist\SHA256SUMS.txt` 与 `dist` 文档副本同步（保留 `dist\LICENSE`，哈希仍为 `08F3D2B3…0F549E`）；新正式实例 PID 22252 于 11:46:12 启动、响应正常，浮层可见，`settings.json`、`accounts.json` 与暖会话开关未改。
+- 实机验证（正式实例 PID 22252 + 隔离合成紫色 topmost 遮挡窗，未重启 Explorer、未关闭用户窗口）：普通悬停 636ms 显示、移出 15–26ms 隐藏（另一轮因桌面自动化移动光标回钉 46 次耗时 1467ms）；合成窗 `CC00CC` 覆盖提示中心后看门狗 **23ms** 内重新置顶，可见 z 序 `QuotaTip` 第 1、合成窗第 2、上方相交遮挡 0，前台焦点未变；5 个采样点像素与遮挡前完全一致（`pixel_restored=True`、`all5_restored=True`），确认重抬后未空白。持续 17 次 topmost 重抢（1611ms）仅新增 1 条 `taskbar_tip_relifted` 日志，382ms 恢复置顶；隐藏后 1300ms 内提示不可见且日志增量为 0；销毁合成窗后二次悬停 636ms 显示、隐藏 15ms，前台与光标均恢复。详见 `VALIDATION.md` 顶部。
+- 资源点采样：PID 22252 运行约 400 秒后连续 10 次、每秒 1 次采样，10 次恒定：Working Set 13,246,464 B（12.63 MiB）、Private Bytes 2,174,976 B（2.07 MiB）、线程 4；对比本轮开始前记录的约 14.9 MiB / 2.2 MiB，WS 约低 2.3 MiB、Private 约低 0.13 MiB（短时点采样，详见 `PERFORMANCE.md` 顶部）。
+- 未验证与缺口：仅单显示器 1920×1080/96 DPI 实机；Windows 10、多显示器/DPI、真实独占全屏、真实开始菜单/任务栏弹出层交互与 60 秒跨周期日志限频的长时间实机运行未测；当前会话无子 Agent 委派工具，独立 Reviewer 未执行；本轮未重跑 `tools\test-*.ps1` GUI 回归脚本（改动仅提示窗看门狗，避免干扰运行实例）。未提交 Git。
+
+## 2026-12-29 悬停提示被最大化/全屏应用遮挡修复与部署
+
+- 根因：`show_tip()` 只用 `UpdateLayeredWindow` 与 `ShowWindow(SW_SHOWNOACTIVATE)`，提示窗未重新置顶，实测在可见 z 序中落到第 17 位，被任务栏、最大化的 Muse 与 WINWORD 压住；浮层因每帧 `SetWindowPos(HWND_TOPMOST)` 正常。
+- 修复：`show_tip()` 在绘制成功后用 `SetWindowPos(self.tip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)` 重新置顶（`src/taskbar.rs:1965-1978`）；普通态与全屏抑制态悬停共用该唯一显示路径。不改位置尺寸、不抢焦点、不触发 `RELIFT`。
+- 验证与部署：`cargo test --offline` 161 通过、0 失败、1 忽略；Clippy 退出 0；Release 构建 782,336 字节，SHA-256 `6215750C42C291CB7260B6807EB40E65CDC0A001710E65E6D976D50EED9B4F44`。旧正式/`dist` EXE 与文档备份在 `target\backup-hover-tip-20261229`（10 项校验 0 不匹配）；旧 PID 14340 正常退出（59ms、无残留）；新 EXE 已同步 `target\release` 与 `dist`，`dist\SHA256SUMS.txt` 与文档副本已同步（保留 `dist\LICENSE`）；新正式实例 PID 5940 启动成功（2.12s 内浮层可见）。
+- 实机验证：正式实例用隔离合成前景窗验证。最大化场景提示 768ms 出现，rect `1099,990-1312,1049`（213×59），与最大化窗重叠 100%，可见 z 序 `tipZ=1` 位于合成最大化窗 `z=5` 之上、上方相交遮挡 0；屏幕采样 16 色、亮像素 845，1.2s 稳定且未抢焦点，移出 25ms 隐藏。全屏抑制场景 1891ms 浮层隐藏，提示 860ms 出现，`tipZ=1` 位于全屏窗 `z=4` 之上，屏幕采样同为 16 色，移出 104ms 隐藏，恢复前台后浮层可见；合成窗已退出，前台与光标已恢复。GUI z 序无有意义的单元测试，未新增测试；清理探针计划任务与临时脚本，保留日志。未提交 Git。
 
 ## 2026-12-27 全屏悬停 v2 修复与重新部署
 
 - 根因：抑制态悬停被 `WindowFromPoint` 必须命中任务栏的门控挡住；全屏应用盖住任务栏时命中全屏窗。已移除该门控，只按隐藏浮层锚点判定光标。
-- 验证与部署：`cargo test --offline` 161 通过、0 失败、1 忽略；Clippy 退出 0；Release 构建 782,336 字节，SHA-256 `19568402DFF71BEB3A65A5D0242BD84324C9447C642121EEE9DAD2DE24AAA4A1`；隔离不透明全屏窗验证提示可见（屏幕提示区域 16 色）。已同步 `target\release`/`dist` 并更新 `SHA256SUMS.txt`；旧 PID 2968 正常退出（523ms，备份在 `target\backup-fullscreen-hover-v2-premerge`），新正式实例 PID 8876 运行正常。正式实例上的不透明全屏悬停直接复测受前台抢占未完成，真实全屏游戏效果待确认；未提交 Git。
+- 验证与部署：`cargo test --offline` 161 通过、0 失败、1 忽略；Clippy 退出 0；Release 构建 782,336 字节，SHA-256 `19568402DFF71BEB3A65A5D0242BD84324C9447C642121EEE9DAD2DE24AAA4A1`；隔离不透明全屏窗验证提示可见（屏幕提示区域 16 色）。已同步 `target\release`/`dist`/`SHA256SUMS.txt`/文档副本（`dist` EXE 为同源路径映射构建 `BF683EC0…4B3E59`）；旧 PID 2968 正常退出（523ms，备份在 `target\backup-fullscreen-hover-v2-premerge`），新正式实例 PID 8876 运行正常。正式实例全屏实机确认：抑制后浮层隐藏，鼠标停留原额度区域 **717ms** 后提示可见且屏幕采样 16 色，移出后 **47ms** 隐藏，退出全屏后浮层恢复；日志无错误/暖会话。未提交 Git。
 
 ## 2026-12-27 GitHub 发布准备
 
-已合并 Phase 2 暖会话及全屏悬停修改。当前按原额度区域坐标判定悬停，任务栏被遮挡时的效果待实机验证。发布版使用路径映射重新构建，仅更新 dist，未替换本机运行实例。原始日志、性能采样和 Phase 2 本机证据仅在本地保留。构建验证见 VALIDATION.md。
+已合并 Phase 2 暖会话及全屏悬停修改。当前按原额度区域坐标判定悬停，已在正式实例与隔离不透明全屏窗验证；发布版使用路径映射重建，`dist` EXE 为 `BF683EC0…4B3E59`。原始日志、性能采样和 Phase 2 本机证据仅在本地保留。构建验证见 VALIDATION.md。
 
 ## 2026-12-27 全屏隐藏浮层保留悬停详情（历史版本，要求命中任务栏）
 
