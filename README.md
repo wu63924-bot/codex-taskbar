@@ -10,7 +10,11 @@
 
 
 
-🎬 [观看 36 秒宣传视频](https://github.com/wu63924-bot/codex-taskbar/releases/tag/promo-video-20261229) · [Watch the 36s promo video](https://github.com/wu63924-bot/codex-taskbar/releases/tag/promo-video-20261229)
+https://github.com/user-attachments/assets/0b63226e-559e-4ee7-a3b9-e32ed3095d19
+
+
+
+<sub>[⬇ 下载高清版宣传视频 / Download the HD promo video](https://github.com/wu63924-bot/codex-taskbar/releases/tag/promo-video-20261229)</sub>
 
 
 ¹ [分发文件](VALIDATION.md)为 783,872 字节。12.63 MiB 来自 [Windows 11 同源版本的 10 次短时采样](PERFORMANCE.md)，仅计主进程，不含 Codex CLI 子进程。使用前需安装 **Codex CLI**。图中账户、额度和时间均为虚构示例。
